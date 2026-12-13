@@ -1,0 +1,26 @@
+# Keil MDK 编译产物与临时文件（不上传大体积二进制与本机路径配置）
+**/Objects/
+**/Listings/
+**/DebugConfig/
+**/RTE/
+*.uvoptx
+*.uvguix.*
+*.axf
+*.hex
+*.bin
+*.o
+*.d
+*.crf
+*.dep
+*.lnp
+*.htm
+*.sct
+*.map
+*.iex
+*.build_log.htm
+*.tmp
+*.log
+*.bak
+~$*
+.DS_Store
+Thumbs.db

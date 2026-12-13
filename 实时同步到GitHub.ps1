@@ -20,15 +20,18 @@ function Write-Log($Msg, $Color = "White") {
 
 function Invoke-GitSync {
     Set-Location -Path $RepoPath
-    $status = git status --porcelain
+    $status = git -c core.quotepath=false status --porcelain
     if ([string]::IsNullOrWhiteSpace($status)) {
         return
     }
 
     $lines = $status -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
     $shortFiles = ($lines | ForEach-Object {
-        $parts = $_.Trim() -split "\s+", 2
-        if ($parts.Count -eq 2) { Split-Path $parts[1].Trim('"') -Leaf }
+        $trimLine = $_.Trim()
+        if ($trimLine.Length -gt 2) {
+            $rel = $trimLine.Substring(2).Trim().Trim('"')
+            Split-Path $rel -Leaf
+        }
     } | Select-Object -Unique -First 3) -join ", "
 
     $timeTag = Get-Date -Format "yyyy-MM-dd HH:mm:ss"

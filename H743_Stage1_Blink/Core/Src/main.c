@@ -66,11 +66,24 @@ int fputc(int ch, FILE *f)
   HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, 100);
   return ch;
 }
-/* USER CODE BEGIN 0 */
 
 #define SHT30_ADDR  (0x44 << 1)
 
-// ?? 0 ??????,?? 1 ??????
+// ???:?????(PE3)
+#define BUZZER_ON   GPIO_PIN_SET
+#define BUZZER_OFF  GPIO_PIN_RESET
+
+// ???(?? PE4):??????????????
+#define RELAY_ON    GPIO_PIN_RESET
+#define RELAY_OFF   GPIO_PIN_SET
+
+// ????????(????????????)
+#define TEMP_ALARM_HIGH   30.0f   // ?? > 30.0? ????
+#define TEMP_ALARM_LOW    29.0f   // ???? < 29.0? ?????
+#define HUMI_ALARM_HIGH   65.0f   // ?? > 65.0% ????
+#define HUMI_ALARM_LOW    60.0f   // ???? < 60.0% ?????
+
+// ?? SHT30 ???,?? 0 ????,? 0 ????
 uint8_t SHT30_Read(float *temp, float *humi)
 {
   uint8_t cmd[2] = {0x24, 0x00}; // ?????????
@@ -79,10 +92,10 @@ uint8_t SHT30_Read(float *temp, float *humi)
   // 1. ??????
   if (HAL_I2C_Master_Transmit(&hi2c1, SHT30_ADDR, cmd, 2, 100) != HAL_OK)
   {
-    return 1; // ??? ACK,???????????
+    return 1; // ??? ACK
   }
 
-  // 2. ?????????(????? 15ms,? 20ms ????)
+  // 2. ?????????(??? 15ms,? 20ms ??)
   HAL_Delay(20);
 
   // 3. ?? 6 ????
@@ -91,7 +104,7 @@ uint8_t SHT30_Read(float *temp, float *humi)
     return 2;
   }
 
-  // 4. ??????????????????
+  // 4. ???????????
   uint16_t rawTemp = ((uint16_t)buf[0] << 8) | buf[1];
   uint16_t rawHumi = ((uint16_t)buf[3] << 8) | buf[4];
 
@@ -136,7 +149,14 @@ int main(void)
   MX_USART1_UART_Init();
   MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
+  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, BUZZER_OFF); // ?????????
+  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_OFF);  // ?????????
 
+  uint32_t last_sample_tick = 0; // ???? SHT30 ????
+  uint32_t last_alarm_tick  = 0; // ???????????
+  uint8_t  alarm_flag = 0;       // ????:0=??,1=????
+  uint8_t  beep_phase = 0;       // ?????????
+  float    temp = 0.0f, humi = 0.0f;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -144,27 +164,63 @@ int main(void)
   while (1)
   {
     /* USER CODE END WHILE */
-		float temp = 0.0f, humi = 0.0f;
 
-    HAL_GPIO_WritePin(GPIOH, GPIO_PIN_7, GPIO_PIN_RESET); // ????????????
+    /* USER CODE BEGIN 3 */
+    uint32_t now = HAL_GetTick();
 
-    if (SHT30_Read(&temp, &humi) == 0)
+    // ??? 1?? 200ms ????? SHT30 ???????
+    if ((now - last_sample_tick) >= 200)
     {
-      // ??????:??? RawData ????,?? FireWater ???????!
-      printf("SHT30:%.2f,%.2f\r\n", temp, humi);
+      last_sample_tick = now;
+      if (SHT30_Read(&temp, &humi) == 0)
+      {
+        // ????:??????,?????????,?????
+        if (!alarm_flag && (temp > TEMP_ALARM_HIGH || humi > HUMI_ALARM_HIGH))
+        {
+          alarm_flag = 1;
+          HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_ON);  // ?????
+        }
+        else if (alarm_flag && (temp < TEMP_ALARM_LOW && humi < HUMI_ALARM_LOW))
+        {
+          alarm_flag = 0;
+          HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_OFF); // ?????
+          HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, BUZZER_OFF); // ????
+        }
+
+        // ?? 3 ????? VOFA+:??, ??, ??????(0?100?????)
+        printf("SHT30:%.2f,%.2f,%d\r\n", temp, humi, alarm_flag ? 100 : 0);
+      }
+      else
+      {
+        printf("SHT30 Read Error!\r\n");
+      }
+    }
+
+    // ??? 2?????????????(???,??????!)
+    if (alarm_flag)
+    {
+      // ???:?“?? 100ms??? 400ms”??????,??????
+      uint32_t interval = beep_phase ? 100 : 400;
+      if ((now - last_alarm_tick) >= interval)
+      {
+        last_alarm_tick = now;
+        beep_phase = !beep_phase;
+        HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, beep_phase ? BUZZER_ON : BUZZER_OFF);
+        HAL_GPIO_WritePin(GPIOH, GPIO_PIN_7, beep_phase ? GPIO_PIN_RESET : GPIO_PIN_SET);
+      }
     }
     else
     {
-      printf("SHT30 Error! Check PB8/PB9/3V3/GND\r\n");
+      // ???:??? 1 ????????????,???????
+      if ((now - last_alarm_tick) >= 1000)
+      {
+        last_alarm_tick = now;
+        HAL_GPIO_TogglePin(GPIOH, GPIO_PIN_7);
+        HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, BUZZER_OFF);
+      }
     }
-
-    HAL_Delay(100);
-    HAL_GPIO_WritePin(GPIOH, GPIO_PIN_7, GPIO_PIN_SET);   // ????
-    HAL_Delay(400);                                       // ? 0.5 ?????
-  /* USER CODE END 3 */
   }
-	    /* USER CODE BEGIN 3 */
-    
+  /* USER CODE END 3 */
 }
 
 /**
@@ -334,12 +390,26 @@ static void MX_GPIO_Init(void)
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOE_CLK_ENABLE();
   __HAL_RCC_GPIOH_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, GPIO_PIN_SET);
+
+  /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOH, GPIO_PIN_7, GPIO_PIN_RESET);
+
+  /*Configure GPIO pins : PE3 PE4 */
+  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PH7 */
   GPIO_InitStruct.Pin = GPIO_PIN_7;

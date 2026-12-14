@@ -4,6 +4,27 @@
 
 ---
 
+## [v7.0-stage7-freertos] - 2026-12-14 · FreeRTOS 多任务实时架构 + 互斥量解耦 + 多任务联合看门狗（IWDG1）终极通关 🏆✅
+### 新增模块与工业级架构重构
+- **CubeMX RTOS 与看门狗底层配置**：
+  - 将 HAL 时基从 `SysTick` 切换至 **`TIM6`**，彻底隔离 FreeRTOS 内核滴答定时器；
+  - 启用 **`FREERTOS CMSIS_V2`**（`TOTAL_HEAP_SIZE = 32768 B`、`defaultTask` 栈 `512 Words`），调整 `USART2` 抢占优先级至 `6` 满足 FreeRTOS 中断安全规范；
+  - 启用独立看门狗 **`IWDG1`**（`Prescaler = 64`、`Reload = 2000` → **4.0 秒硬件超时自动复位**）；
+  - 解决 Keil Arm Compiler 6（ARMCLANG）兼容问题：引入官方 `portable/GCC/ARM_CM4F` 移植层，实现 **`0 Error(s), 0 Warning(s)`**（`Code=54548 B`）。
+- **模块化 RTOS 核心 (`app_rtos.h` / `app_rtos.c`)**：
+  - **4 个优先级解耦实时任务**：
+    - `Task_Comm`（`osPriorityHigh`, `5ms`）：集中调度 W5500 `Modbus-TCP (:502)` + `Web (:80)` + `USART2 Modbus-RTU`，毫秒级网络响应；
+    - `Task_Sensor`（`osPriorityAboveNormal`, `200ms`）：SHT30 转换期采用 **`osDelay(20)` 主动让出 CPU** 替代阻塞延时，完成滞回防抖判警与 VOFA+ 遥测；
+    - `Task_UI`（`osPriorityNormal`, `250ms`）：快照脱锁后独立刷新 2.8 寸 ILI9341 彩屏（杜绝 SPI1 刷屏阻塞通信），并在信息栏实时渲染绿色 **`RTOS:xxxxx s WDG`** 存活计时器；
+    - `Task_Supervisor`（`50ms`）：负责声光告警节奏与 **多任务健康心跳联合喂狗**（仅当 `Comm + Sensor + UI` 全部上报存活位才执行 `HAL_IWDG_Refresh`，任一任务死锁超 4 秒硬件自动重启自恢复）。
+  - **2 把优先级继承互斥量 (`osMutexPrioInherit`)**：`g_dataMutex` 保护共享传感数据与 Modbus 寄存器、`g_uartMutex` 保护调试串口防交错乱码，消除优先级反转风险。
+- **跨看门狗周期全链路真机压测 100% 通过（9.1 秒连续并发）**：
+  - `Ping` 4/4 全部 `<1ms`（0% 丢包）；
+  - `06H` 远程写入 `31.0℃` 成功、非法越界值 `99.9℃` 精准拦截；
+  - 在 **9.1 秒（> 2 倍 IWDG1 超时周期）** 内并发交叉执行 6 轮 `Modbus-TCP (:502)` + 6 轮 `HTTP GET (:80)`，期间 `TempLim=31.0℃` 零复位丢失、温湿度持续实时跳动、零死锁，最终恢复默认阈值 `32.0℃`。
+
+---
+
 ## [v6.0-stage6-w5500-eth] - 2026-12-14 · W5500 硬件以太网、Modbus-TCP 服务器与嵌入式 Web 监控 ✅
 ### 新增模块与功能
 - **硬件 SPI2 总线与 W5500 避坑接入**：在反客无冲突空闲引脚 **`PB13(SCK)/PB14(MISO)/PB15(MOSI)` + `PB12(SCS)/PD3(RST)/PD4(INT)`** 启用 `SPI2`（**`8 Bits`** 数据宽度、32 分频 = `6.25 MBit/s`、Mode 0），完成 2×5 双排针背面走线核验与 `VERSIONR == 0x04` 芯片通信自检。
@@ -69,6 +90,5 @@
 
 ---
 
-## 📋 后续规划版本里程碑
-- `v5.1-stage5b-adc`：10kΩ 电位器到货后补充 16 位 ADC 模拟量采样与大屏/Modbus 同步
-- `v7.0-stage7-freertos`：移植 FreeRTOS 多任务实时调度架构（采集/显示/通信/告警任务解耦）+ IWDG 独立看门狗工业加固
+## 📋 后续可选硬件扩展
+- `v7.1-ext-adc-relay`：待 10kΩ 电位器与螺丝刀到货后，无缝补接 16 位 ADC 模拟量通道与 5V 光耦继电器物理负载及双路 RS485 差分总线实测。

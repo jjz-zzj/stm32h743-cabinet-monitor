@@ -1,5 +1,6 @@
 #include "w5500.h"
 #include "app_rtos.h"
+#include "w25q64.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -303,8 +304,9 @@ static void W5500_ServeModbusTCP(uint16_t *mb_regs, uint16_t reg_count)
               (reg_addr == 4 && reg_val >= 100 && reg_val <= 950))
           {
             mb_regs[reg_addr] = reg_val;
+            W25Q64_SaveConfig(mb_regs[3], mb_regs[4]); // 掉电持久保存到 W25Q64
             W5500_Send(sn, rx, 12); // 标准 06H 原样回显 12 字节确认帧
-            printf("[Modbus-TCP] Reg[%d] Updated -> %d\r\n", reg_addr, reg_val);
+            printf("[Modbus-TCP] Reg[%d] Updated -> %d (Saved to W25Q64)\r\n", reg_addr, reg_val);
           }
         }
       }
@@ -360,6 +362,9 @@ static const char HTTP_INDEX_HTML[] =
 ".dbox b{display:block;font-size:16px;color:#e2e8f0;margin-top:3px}"
 ".bar{height:6px;background:#1e293b;border-radius:4px;overflow:hidden;margin-top:6px}.bar i{display:block;height:100%;background:var(--gn)}"
 "#msg{font-size:12px;color:var(--gn);min-height:18px;margin-top:8px}"
+"table{width:100%;border-collapse:collapse;margin-top:10px;font-size:12px}"
+"th,td{padding:7px 8px;border-bottom:1px solid var(--bd);text-align:left}th{color:var(--sub);font-weight:600}"
+".tag-a{color:#fca5a5;font-weight:700}.tag-r{color:#86efac;font-weight:700}"
 "</style></head><body>"
 "<div class='top'><div><h1>STM32H743 工业机柜环境监护控制台</h1>"
 "<small>FreeRTOS CMSIS_V2 · W5500 硬协议栈 (192.168.10.100) · Modbus-TCP :502 · 1s 无刷新实时同步</small></div>"
@@ -386,7 +391,7 @@ static const char HTTP_INDEX_HTML[] =
 "<button class='btn-r' onclick='quickSet(250,650)'>报警联动测试 (25℃)</button>"
 "<button class='btn-g' onclick='quickSet(320,650)'>恢复默认 (32℃/65%)</button>"
 "</div><div id='msg'></div></div>"
-"<div class='card'><div class='lbl'><span>FreeRTOS 实时内核诊断（堆余量 & 4 任务栈高水位）</span><span>总堆 32768 B / 单任务栈 2048 B</span></div>"
+"<div class='card' style='margin-bottom:14px'><div class='lbl'><span>FreeRTOS 实时内核诊断（堆余量 & 4 任务栈高水位）</span><span>总堆 32768 B / 单任务栈 2048 B</span></div>"
 "<div class='diag'>"
 "<div class='dbox'>当前空闲堆 (FreeHeap)<b id='heap'>--</b><div class='bar'><i id='bHeap' style='width:50%'></i></div></div>"
 "<div class='dbox'>历史最低堆 (MinEver)<b id='minH'>--</b><div class='bar'><i id='bMinH' style='width:50%'></i></div></div>"
@@ -395,6 +400,13 @@ static const char HTTP_INDEX_HTML[] =
 "<div class='dbox'>Task_UI 剩余栈<b id='s2'>--</b><div class='bar'><i id='b2'></i></div></div>"
 "<div class='dbox'>Task_Sup 剩余栈<b id='s3'>--</b><div class='bar'><i id='b3'></i></div></div>"
 "</div></div>"
+"<div class='card'><div class='lbl'><span>W25Q64 (8MB QSPI Flash) 掉电参数记忆 & 告警黑匣子</span>"
+"<span id='fInfo'>Flash 检测中...</span></div>"
+"<div class='row' style='margin-top:4px'>"
+"<button class='btn-s' onclick='loadLogs()'>刷新黑匣子记录</button>"
+"<button class='btn-r' onclick='clearLogs()'>清空历史日志</button></div>"
+"<table><thead><tr><th>#序号</th><th>事件</th><th>发生时刻</th><th>温度</th><th>湿度</th><th>当时阈值</th></tr></thead>"
+"<tbody id='logTb'><tr><td colspan='6' style='color:#94a3b8'>加载中...</td></tr></tbody></table></div>"
 "<script>"
 "const th=[],hh=[],MAX=60;let initIn=false;"
 "const $=id=>document.getElementById(id);"
@@ -428,15 +440,22 @@ static const char HTTP_INDEX_HTML[] =
 "async function quickSet(t10,h10){try{"
 "const r=await fetch('/api/set?t='+t10+'&h='+h10);const d=await r.json();"
 "if(d.ok){$('inT').value=d.tl.toFixed(1);$('inH').value=d.hl.toFixed(1);"
-"$('msg').textContent='✔ 已同步写入 STM32 寄存器：温度上限 '+d.tl.toFixed(1)+'℃，湿度上限 '+d.hl.toFixed(1)+'%';poll();}"
+"$('msg').textContent='✔ 已写入 STM32 并掉电保存至 W25Q64 Flash：温度上限 '+d.tl.toFixed(1)+'℃，湿度上限 '+d.hl.toFixed(1)+'%';poll();setTimeout(loadLogs,400);}"
 "}catch(e){$('msg').textContent='✖ 下发失败，请检查网络连接';}}"
 "function applyLim(){const tv=Math.round(parseFloat($('inT').value)*10),hv=Math.round(parseFloat($('inH').value)*10);"
 "if(isNaN(tv)||isNaN(hv)||tv<100||tv>800||hv<100||hv>950){$('msg').textContent='✖ 范围非法：温度 10~80℃，湿度 10~95%';return;}"
 "quickSet(tv,hv);}"
-"poll();setInterval(poll,1000);"
+"async function loadLogs(){try{"
+"const r=await fetch('/api/logs',{cache:'no-store'});const d=await r.json();"
+"$('fInfo').textContent=(d.ok?'JEDEC '+d.jedec+' (8MB)':'Flash异常')+' ｜ 参数已掉电保存 '+d.saves+' 次 ｜ 日志 '+d.total+'/128 条';"
+"const tb=$('logTb');if(!d.logs.length){tb.innerHTML=\"<tr><td colspan='6' style='color:#94a3b8'>暂无告警事件记录（点上方「报警联动测试」即可产生掉电黑匣子日志）</td></tr>\";return;}"
+"tb.innerHTML=d.logs.map(x=>`<tr><td>#${x.seq}</td><td class='${x.ev?'tag-a':'tag-r'}'>${x.ev?'▲ 触发告警':'● 恢复正常'}</td><td>${fmt(x.up)}</td><td>${x.t.toFixed(1)}℃</td><td>${x.h.toFixed(1)}%</td><td>T>${x.tl.toFixed(1)}℃ / H>${x.hl.toFixed(1)}%</td></tr>`).join('');"
+"}catch(e){}}"
+"async function clearLogs(){try{await fetch('/api/logs/clear');loadLogs();}catch(e){}}"
+"poll();loadLogs();setInterval(poll,1000);setInterval(loadLogs,5000);"
 "</script></body></html>";
 
-static char http_tx_buf[512];
+static char http_tx_buf[1400];
 
 static void W5500_ServeHttp(uint16_t *mb_regs, uint16_t reg_count)
 {
@@ -520,7 +539,8 @@ static void W5500_ServeHttp(uint16_t *mb_regs, uint16_t reg_count)
             }
             if (ok)
             {
-              printf("[HTTP] Limits -> T>%.1fC, H>%.1f%%\r\n", mb_regs[3] / 10.0f, mb_regs[4] / 10.0f);
+              W25Q64_SaveConfig(mb_regs[3], mb_regs[4]); // 同步掉电保存到 W25Q64
+              printf("[HTTP] Limits -> T>%.1fC, H>%.1f%% (Saved to W25Q64)\r\n", mb_regs[3] / 10.0f, mb_regs[4] / 10.0f);
             }
           }
           int n = snprintf(http_tx_buf, sizeof(http_tx_buf),
@@ -530,6 +550,40 @@ static void W5500_ServeHttp(uint16_t *mb_regs, uint16_t reg_count)
             "{\"ok\":%u,\"tl\":%.1f,\"hl\":%.1f}",
             (unsigned)ok, mb_regs[3] / 10.0f, mb_regs[4] / 10.0f);
           if (n > 0) W5500_Send(sn, (const uint8_t *)http_tx_buf, (uint16_t)n);
+        }
+        else if (strncmp(rx, "GET /api/logs/clear", 19) == 0)
+        {
+          uint8_t err = W25Q64_ClearLogs();
+          int n = snprintf(http_tx_buf, sizeof(http_tx_buf),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":%u}",
+            (unsigned)(err == 0 ? 1 : 0));
+          if (n > 0) W5500_Send(sn, (const uint8_t *)http_tx_buf, (uint16_t)n);
+        }
+        else if (strncmp(rx, "GET /api/logs", 13) == 0)
+        {
+          W25Q64_Info_t fi = {0};
+          AlarmLogEntry_t logs[8];
+          W25Q64_GetInfo(&fi);
+          uint8_t cnt = W25Q64_GetRecentLogs(logs, 8);
+
+          int pos = snprintf(http_tx_buf, sizeof(http_tx_buf),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            "{\"ok\":%u,\"jedec\":\"%02X%02X%02X\",\"saves\":%lu,\"total\":%u,\"logs\":[",
+            (unsigned)fi.ready, fi.jedec[0], fi.jedec[1], fi.jedec[2],
+            (unsigned long)fi.save_count, (unsigned)fi.log_count);
+
+          for (uint8_t i = 0; i < cnt && pos < (int)sizeof(http_tx_buf) - 120; i++)
+          {
+            pos += snprintf(http_tx_buf + pos, sizeof(http_tx_buf) - (size_t)pos,
+              "%s{\"seq\":%lu,\"ev\":%u,\"up\":%lu,\"t\":%.1f,\"h\":%.1f,\"tl\":%.1f,\"hl\":%.1f}",
+              (i > 0 ? "," : ""),
+              (unsigned long)logs[i].seq, (unsigned)logs[i].event_type,
+              (unsigned long)logs[i].uptime_s,
+              logs[i].temp_10 / 10.0f, logs[i].humi_10 / 10.0f,
+              logs[i].t_lim_10 / 10.0f, logs[i].h_lim_10 / 10.0f);
+          }
+          pos += snprintf(http_tx_buf + pos, sizeof(http_tx_buf) - (size_t)pos, "]}");
+          if (pos > 0) W5500_Send(sn, (const uint8_t *)http_tx_buf, (uint16_t)pos);
         }
         else
         {

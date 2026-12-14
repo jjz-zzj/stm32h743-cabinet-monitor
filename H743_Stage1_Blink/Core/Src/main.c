@@ -27,6 +27,7 @@
 #include "ili9341.h"
 #include "w5500.h"
 #include "app_rtos.h"
+#include "w25q64.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -49,6 +50,8 @@
 I2C_HandleTypeDef hi2c1;
 
 IWDG_HandleTypeDef hiwdg1;
+
+QSPI_HandleTypeDef hqspi;
 
 SPI_HandleTypeDef hspi1;
 SPI_HandleTypeDef hspi2;
@@ -77,6 +80,7 @@ static void MX_USART2_UART_Init(void);
 static void MX_SPI1_Init(void);
 static void MX_SPI2_Init(void);
 static void MX_IWDG1_Init(void);
+static void MX_QUADSPI_Init(void);
 void StartDefaultTask(void *argument);
 
 /* USER CODE BEGIN PFP */
@@ -204,6 +208,7 @@ void Modbus_Process(void)
         (reg_addr == 4 && reg_val >= 100 && reg_val <= 950))
     {
       mb_regs[reg_addr] = reg_val;
+      W25Q64_SaveConfig(mb_regs[3], mb_regs[4]);
       HAL_UART_Transmit(&huart2, rx, 8, 100);
       printf("[Modbus] Reg[%d] Updated -> %d\r\n", reg_addr, reg_val);
     }
@@ -279,6 +284,7 @@ int main(void)
   MX_SPI1_Init();
   MX_SPI2_Init();
   MX_IWDG1_Init();
+  MX_QUADSPI_Init();
   /* USER CODE BEGIN 2 */
   HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, BUZZER_OFF); // ?????????
   HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_OFF);  // ?????????
@@ -286,6 +292,10 @@ int main(void)
 	ILI9341_Init(&hspi1);          // 初始化 2.8 寸 ILI9341 屏幕
   CabinetUI_DrawStaticLayout();  // 绘制静态深色工业监控面板框架
 	W5500_Init(&hspi2);            // 初始化 W5500 以太网芯片 (IP: 192.168.10.100)
+  if (W25Q64_Init(&hqspi) == 0)
+  {
+    W25Q64_LoadConfig(&mb_regs[3], &mb_regs[4]); // 加载掉电保存的报警阈值
+  }
   HAL_IWDG_Refresh(&hiwdg1);     // RTOS 启动前预喂狗
   uint32_t last_sample_tick = 0; // ???? SHT30 ????
   uint32_t last_alarm_tick  = 0; // ???????????
@@ -543,6 +553,41 @@ static void MX_IWDG1_Init(void)
   /* USER CODE BEGIN IWDG1_Init 2 */
 
   /* USER CODE END IWDG1_Init 2 */
+
+}
+
+/**
+  * @brief QUADSPI Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_QUADSPI_Init(void)
+{
+
+  /* USER CODE BEGIN QUADSPI_Init 0 */
+
+  /* USER CODE END QUADSPI_Init 0 */
+
+  /* USER CODE BEGIN QUADSPI_Init 1 */
+
+  /* USER CODE END QUADSPI_Init 1 */
+  /* QUADSPI parameter configuration*/
+  hqspi.Instance = QUADSPI;
+  hqspi.Init.ClockPrescaler = 3;
+  hqspi.Init.FifoThreshold = 4;
+  hqspi.Init.SampleShifting = QSPI_SAMPLE_SHIFTING_HALFCYCLE;
+  hqspi.Init.FlashSize = 22;
+  hqspi.Init.ChipSelectHighTime = QSPI_CS_HIGH_TIME_5_CYCLE;
+  hqspi.Init.ClockMode = QSPI_CLOCK_MODE_0;
+  hqspi.Init.FlashID = QSPI_FLASH_ID_1;
+  hqspi.Init.DualFlash = QSPI_DUALFLASH_DISABLE;
+  if (HAL_QSPI_Init(&hqspi) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN QUADSPI_Init 2 */
+
+  /* USER CODE END QUADSPI_Init 2 */
 
 }
 

@@ -2,6 +2,7 @@
 #include "FreeRTOS.h"
 #include "ili9341.h"
 #include "w5500.h"
+#include "w25q64.h"
 #include <stdio.h>
 
 // ==================== 引用 main.c 中的外设句柄与共享数据 ====================
@@ -135,17 +136,19 @@ static void Task_Sensor(void *argument)
         float h_hi = mb_regs[4] / 10.0f;
         float h_lo = h_hi - 5.0f;
 
-        // 工业滞回防抖判警
+        // 工业滞回防抖判警 + 写入 W25Q64 掉电黑匣子日志
         if (!g_state.alarm_flag && (t > t_hi || h > h_hi))
         {
           g_state.alarm_flag = 1;
           HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_ON);
+          W25Q64_AppendLog(1, (int16_t)(t * 10.0f), (uint16_t)(h * 10.0f), mb_regs[3], mb_regs[4]);
         }
         else if (g_state.alarm_flag && (t < t_lo && h < h_lo))
         {
           g_state.alarm_flag = 0;
           HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_OFF);
           HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, BUZZER_OFF);
+          W25Q64_AppendLog(0, (int16_t)(t * 10.0f), (uint16_t)(h * 10.0f), mb_regs[3], mb_regs[4]);
         }
 
         // 原子更新共享状态与 Modbus 保持寄存器

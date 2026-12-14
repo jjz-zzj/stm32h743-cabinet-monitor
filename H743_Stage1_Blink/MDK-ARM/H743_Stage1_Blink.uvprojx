@@ -395,6 +395,11 @@
           <GroupName>Application/User/Core</GroupName>
           <Files>
             <File>
+              <FileName>ili9341.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\ili9341.c</FilePath>
+            </File>
+            <File>
               <FileName>main.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/main.c</FilePath>
@@ -410,9 +415,9 @@
               <FilePath>../Core/Src/stm32h7xx_hal_msp.c</FilePath>
             </File>
             <File>
-              <FileName>ili9341.c</FileName>
+              <FileName>w5500.c</FileName>
               <FileType>1</FileType>
-              <FilePath>..\Core\Src\ili9341.c</FilePath>
+              <FilePath>..\Core\Src\w5500.c</FilePath>
             </File>
           </Files>
         </Group>

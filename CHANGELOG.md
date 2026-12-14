@@ -4,6 +4,18 @@
 
 ---
 
+## [v5.0-stage5-ili9341-spi] - 2026-12-14 · 2.8 寸 ILI9341 工业彩屏 UI 与高速 SPI1 驱动 ✅
+### 新增模块与功能
+- **硬件 SPI1 12.5MHz 高速总线配置**：在反客无冲突引脚 **`PA5 (SCK)` / `PA6 (MISO)` / `PA7 (MOSI)`** 启用 `SPI1`（Full-Duplex Master、**`8 Bits`** 数据宽度避开 H7 默认 4 Bits 陷阱、16 分频 = `12.5 MBit/s`、Mode 0），配 **`PC0 (CS)` / `PC1 (DC)` / `PC2_C (RST)`** 软件控制脚与 H7 模拟开关 `SYSCFG_SWITCH_PC2_CLOSE`。
+- **屏幕供电电路识别与接线避坑**：核验 `2.8" TFT V1.2` 背面 `U2` 稳压芯片已焊、`J1` 焊盘断开、背光三极管 `Q1` 已焊 → **`VCC -> 5V`**、**`LED -> 3V3`** 一次点亮。
+- **模块化驱动与零闪烁工业 UI (`ili9341.h` / `ili9341.c`)**：
+  - 内置完整 5×7 ASCII 点阵字库与 **320×2 字节行缓冲 SPI 块传输** 引擎，兼顾高速刷屏与低栈占用；
+  - 打造 `320×240` 横屏深色工业机柜监控面板（标题栏 + 实时温湿度大字卡片 + Modbus 动态阈值栏 + 红绿状态横幅），数值局部覆写无闪烁、状态横幅仅变化重绘；
+  - 实现与 **SHT30 + 蜂鸣器 + Modbus `06H` 远程改阈值** 的端到端实时大屏联动。
+- **工具链升级**：启用 Arm 官方免费 **`Keil MDK Community`** 社区版（User-Based License），彻底解除 MDK-Lite 32 KB 代码体积限制（当前固件 `Code=36696 B`，`0 Error, 0 Warning`）。
+
+---
+
 ## [v4.0-stage4-modbus-rtu] - 2026-12-14 · 工业 Modbus RTU 从机协议与上位机双向测控 ✅
 ### 新增模块与功能
 - **USART2 异步中断接收架构**：在反客空闲引脚 **`PD5 (TX)` / `PD6 (RX)`** 启用 `USART2`（9600-8-N-1 + 全局中断），配合 `HAL_UART_RxCpltCallback` 单字节非阻塞收帧与 `HAL_UART_ErrorCallback` 过载自动恢复防死锁机制。
@@ -43,8 +55,6 @@
 ---
 
 ## 📋 后续规划版本里程碑
-- `v3.0-stage3-buzzer-relay`：接入 5V 有源蜂鸣器 + 继电器（`PE3/PE4`）与 TIM 定时器非阻塞采样控制
-- `v4.0-stage4-rs485-modbus`：接入双路 TTL 转 RS485（`PD5/PD6`）跑通工业 Modbus RTU 协议
-- `v5.0-stage5-ili9341-adc`：接入 2.8 寸 ILI9341 SPI 触摸屏（`SPI1`）+ 10kΩ 电位器 16 位 ADC 采集
+- `v5.1-stage5b-adc`：10kΩ 电位器到货后补充 16 位 ADC 模拟量采样与大屏/Modbus 同步
 - `v6.0-stage6-w5500-eth`：接入 W5500 以太网模块（`SPI2`）实现局域网 TCP / Modbus-TCP 监控
 - `v7.0-stage7-freertos`：移植 FreeRTOS 多任务实时调度架构 + IWDG 独立看门狗工业加固

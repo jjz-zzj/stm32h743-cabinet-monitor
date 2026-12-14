@@ -1,6 +1,7 @@
 #include "w5500.h"
 #include "app_rtos.h"
 #include "w25q64.h"
+#include "ota_service.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -367,7 +368,7 @@ static const char HTTP_INDEX_HTML[] =
 ".tag-a{color:#fca5a5;font-weight:700}.tag-r{color:#86efac;font-weight:700}"
 "</style></head><body>"
 "<div class='top'><div><h1>STM32H743 工业机柜环境监护控制台</h1>"
-"<small>FreeRTOS CMSIS_V2 · W5500 硬协议栈 (192.168.10.100) · Modbus-TCP :502 · 1s 无刷新实时同步</small></div>"
+"<small id='subHdr'>FreeRTOS CMSIS_V2 · W5500 (192.168.10.100) · Modbus-TCP :502 · OTA :6000</small></div>"
 "<div id='st' class='badge ok'>● 连接中...</div></div>"
 "<div class='grid'>"
 "<div class='card'><div class='lbl'><span>实时温度 (SHT30)</span><span id='tlTag'>上限 32.0℃</span></div>"
@@ -429,8 +430,9 @@ static const char HTTP_INDEX_HTML[] =
 "$('tDelta').textContent='距离告警余量: '+(d.tl-d.t).toFixed(1)+' ℃ (回差 1.5℃)';"
 "$('hDelta').textContent='距离告警余量: '+(d.hl-d.h).toFixed(1)+' % (回差 5.0%)';"
 "if(!initIn){$('inT').value=d.tl.toFixed(1);$('inH').value=d.hl.toFixed(1);initIn=true;}"
-"const st=$('st');if(d.al){st.className='badge err';st.textContent='▲ 告警：温湿度超限！';}"
-"else{st.className='badge ok';st.textContent='● 系统状态：运行正常';}"
+"const st=$('st');const alMap=['● 系统状态：运行正常','▲ 告警：温度超限！','▲ 告警：湿度超限！','▲ 告警：温湿度超限！'];"
+"st.className=d.al?'badge err':'badge ok';st.textContent=alMap[d.al&3];"
+"if(d.slot)$('subHdr').textContent='当前运行: Slot '+d.slot+' v'+d.ver+' (OTA:'+d.ota+'次 / 回滚:'+d.rb+'次) · W5500 :502/:80/:6000';"
 "$('up').textContent=fmt(d.up);$('wdg').textContent=d.wdg;$('net').textContent='延迟正常 · 已同步';"
 "$('heap').textContent=d.heap+' B';$('bHeap').style.width=(d.heap/327.68).toFixed(1)+'%';"
 "$('minH').textContent=d.minHeap+' B';$('bMinH').style.width=(d.minHeap/327.68).toFixed(1)+'%';"
@@ -449,13 +451,15 @@ static const char HTTP_INDEX_HTML[] =
 "const r=await fetch('/api/logs',{cache:'no-store'});const d=await r.json();"
 "$('fInfo').textContent=(d.ok?'JEDEC '+d.jedec+' (8MB)':'Flash异常')+' ｜ 参数已掉电保存 '+d.saves+' 次 ｜ 日志 '+d.total+'/128 条';"
 "const tb=$('logTb');if(!d.logs.length){tb.innerHTML=\"<tr><td colspan='6' style='color:#94a3b8'>暂无告警事件记录（点上方「报警联动测试」即可产生掉电黑匣子日志）</td></tr>\";return;}"
-"tb.innerHTML=d.logs.map(x=>`<tr><td>#${x.seq}</td><td class='${x.ev?'tag-a':'tag-r'}'>${x.ev?'▲ 触发告警':'● 恢复正常'}</td><td>${fmt(x.up)}</td><td>${x.t.toFixed(1)}℃</td><td>${x.h.toFixed(1)}%</td><td>T>${x.tl.toFixed(1)}℃ / H>${x.hl.toFixed(1)}%</td></tr>`).join('');"
+"const evMap=['● 恢复正常','▲ 温度超限','▲ 湿度超限','▲ 温湿度超限'];"
+"tb.innerHTML=d.logs.map(x=>`<tr><td>#${x.seq}</td><td class='${x.ev?'tag-a':'tag-r'}'>${evMap[x.ev&3]}</td><td>${fmt(x.up)}</td><td>${x.t.toFixed(1)}℃</td><td>${x.h.toFixed(1)}%</td><td>T>${x.tl.toFixed(1)}℃ / H>${x.hl.toFixed(1)}%</td></tr>`).join('');"
 "}catch(e){}}"
 "async function clearLogs(){try{await fetch('/api/logs/clear');loadLogs();}catch(e){}}"
 "poll();loadLogs();setInterval(poll,1000);setInterval(loadLogs,5000);"
 "</script></body></html>";
 
-static char http_tx_buf[1400];
+static char     http_tx_buf[1400];
+static uint32_t http_conn_tick = 0;
 
 static void W5500_ServeHttp(uint16_t *mb_regs, uint16_t reg_count)
 {
@@ -466,19 +470,33 @@ static void W5500_ServeHttp(uint16_t *mb_regs, uint16_t reg_count)
   switch (sr)
   {
     case SOCK_CLOSED:
+      http_conn_tick = 0;
       W5500_WriteReg8(Sn_MR, reg_bsb, Sn_MR_TCP);
       W5500_WriteReg16(Sn_PORT, reg_bsb, W5500_HTTP_PORT);
       W5500_ExecCmd(sn, Sn_CR_OPEN);
       break;
 
     case SOCK_INIT:
+      http_conn_tick = 0;
       W5500_ExecCmd(sn, Sn_CR_LISTEN);
       break;
 
     case SOCK_ESTABLISHED:
     {
+      if (http_conn_tick == 0) http_conn_tick = HAL_GetTick();
       char rx[256];
       uint16_t len = W5500_Recv(sn, (uint8_t *)rx, sizeof(rx) - 1);
+      if (len == 0)
+      {
+        // 防浏览器空闲预连接霸占单 Socket 1：超过 1.5s 无数据主动断开释放
+        if ((HAL_GetTick() - http_conn_tick) > 1500U)
+        {
+          http_conn_tick = 0;
+          W5500_ExecCmd(sn, Sn_CR_DISCON);
+        }
+        break;
+      }
+      http_conn_tick = 0;
       if (len > 0)
       {
         rx[len] = '\0';
@@ -492,6 +510,8 @@ static void W5500_ServeHttp(uint16_t *mb_regs, uint16_t reg_count)
         {
           CabinetDiag_t diag = {0};
           CabinetRTOS_GetDiag(&diag);
+          uint32_t ota_c = 0, rb_c = 0;
+          OTA_GetStats(&ota_c, &rb_c, NULL);
           float t    = ((int16_t)mb_regs[0]) / 10.0f;
           float h    = mb_regs[1] / 10.0f;
           uint8_t al = (uint8_t)mb_regs[2];
@@ -505,12 +525,14 @@ static void W5500_ServeHttp(uint16_t *mb_regs, uint16_t reg_count)
             "Connection: close\r\n\r\n"
             "{\"t\":%.1f,\"h\":%.1f,\"al\":%u,\"tl\":%.1f,\"hl\":%.1f,"
             "\"up\":%lu,\"wdg\":%lu,\"heap\":%lu,\"minHeap\":%lu,"
-            "\"stk\":[%lu,%lu,%lu,%lu]}",
+            "\"stk\":[%lu,%lu,%lu,%lu],\"slot\":\"%c\",\"ver\":\"%s\",\"ota\":%lu,\"rb\":%lu}",
             t, h, (unsigned)al, t_hi, h_hi,
             (unsigned long)diag.uptime_s, (unsigned long)diag.wdg_feeds,
             (unsigned long)diag.free_heap, (unsigned long)diag.min_free_heap,
             (unsigned long)diag.stack_free_bytes[0], (unsigned long)diag.stack_free_bytes[1],
-            (unsigned long)diag.stack_free_bytes[2], (unsigned long)diag.stack_free_bytes[3]);
+            (unsigned long)diag.stack_free_bytes[2], (unsigned long)diag.stack_free_bytes[3],
+            OTA_GetCurrentSlotChar(), OTA_GetCurrentVersion(),
+            (unsigned long)ota_c, (unsigned long)rb_c);
           if (n > 0)
           {
             if (n >= (int)sizeof(http_tx_buf)) n = sizeof(http_tx_buf) - 1;
@@ -604,9 +626,87 @@ static void W5500_ServeHttp(uint16_t *mb_regs, uint16_t reg_count)
   }
 }
 
+// ==================== Socket 2: 自定义二进制以太网 OTA 升级服务器 (:6000) ====================
+static uint8_t  ota_rx_buf[1200];
+static uint16_t ota_rx_len = 0;
+static uint8_t  ota_tx_buf[64];
+
+static void W5500_ServeOTA(void)
+{
+  const uint8_t sn = 2;
+  const uint8_t reg_bsb = sn * 4 + 1;
+  uint8_t sr = W5500_ReadReg8(Sn_SR, reg_bsb);
+
+  switch (sr)
+  {
+    case SOCK_CLOSED:
+      ota_rx_len = 0;
+      W5500_WriteReg8(Sn_MR, reg_bsb, Sn_MR_TCP);
+      W5500_WriteReg16(Sn_PORT, reg_bsb, OTA_TCP_PORT);
+      W5500_ExecCmd(sn, Sn_CR_OPEN);
+      break;
+
+    case SOCK_INIT:
+      W5500_ExecCmd(sn, Sn_CR_LISTEN);
+      break;
+
+    case SOCK_ESTABLISHED:
+    {
+      uint16_t space = (uint16_t)(sizeof(ota_rx_buf) - ota_rx_len);
+      if (space == 0) { ota_rx_len = 0; space = sizeof(ota_rx_buf); }
+
+      uint16_t got = W5500_Recv(sn, ota_rx_buf + ota_rx_len, space);
+      if (got > 0) ota_rx_len += got;
+
+      // 从流缓冲中同步帧头 0xAA 0x55 并完整解包（自动处理 TCP 粘包/分包）
+      while (ota_rx_len >= 2U)
+      {
+        if (ota_rx_buf[0] != OTA_SOF0 || ota_rx_buf[1] != OTA_SOF1)
+        {
+          memmove(ota_rx_buf, ota_rx_buf + 1, --ota_rx_len);
+          continue;
+        }
+        if (ota_rx_len < 9U) break;
+
+        uint16_t plen = (uint16_t)ota_rx_buf[5] | ((uint16_t)ota_rx_buf[6] << 8);
+        uint16_t flen = (uint16_t)(9U + plen);
+        if (flen > sizeof(ota_rx_buf)) { ota_rx_len = 0; break; }
+        if (ota_rx_len < flen) break; // 等待剩余分片到达
+
+        uint16_t tx_n = OTA_ProcessBinaryFrame(ota_rx_buf, flen, ota_tx_buf, sizeof(ota_tx_buf));
+        if (tx_n > 0)
+        {
+          W5500_Send(sn, ota_tx_buf, tx_n);
+        }
+
+        // 消费已处理的一帧
+        ota_rx_len -= flen;
+        if (ota_rx_len > 0) memmove(ota_rx_buf, ota_rx_buf + flen, ota_rx_len);
+
+        // 若刚刚完成了 OTA FINISH 校验与元数据写入，先发完 ACK 再优雅断开并复位跳转新槽！
+        if (OTA_IsRebootPending())
+        {
+          W5500_ExecCmd(sn, Sn_CR_DISCON);
+          OTA_ExecuteReboot();
+        }
+      }
+      break;
+    }
+
+    case SOCK_CLOSE_WAIT:
+      ota_rx_len = 0;
+      W5500_ExecCmd(sn, Sn_CR_DISCON);
+      break;
+
+    default:
+      break;
+  }
+}
+
 void W5500_PollServices(uint16_t *mb_regs, uint16_t reg_count)
 {
   if (!w5500_ready) return;
   W5500_ServeModbusTCP(mb_regs, reg_count);
   W5500_ServeHttp(mb_regs, reg_count);
+  W5500_ServeOTA();
 }

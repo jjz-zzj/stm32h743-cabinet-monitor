@@ -1,5 +1,6 @@
 #include "ili9341.h"
 #include "cn_font.h"
+#include "ota_service.h"
 #include <stdio.h>
 
 static SPI_HandleTypeDef *lcd_spi = NULL;
@@ -382,32 +383,47 @@ void CabinetUI_DrawStaticLayout(void)
   ILI9341_FillRect(165, 44, 145, 92, COLOR_PANEL_BG);
   ILI9341_DrawMixed16(187, 52, "实时湿度(%)", COLOR_CYAN, COLOR_PANEL_BG);
 
-  // 中部网络/Modbus 与 RTOS 状态栏
+  // 中部网络/Modbus 与当前 A/B 槽位/版本栏
   ILI9341_FillRect(10, 144, 300, 38, COLOR_DARKGREY);
-  ILI9341_DrawString(16, 148, "MODBUS:01  TCP:502", COLOR_WHITE, COLOR_DARKGREY, 1);
+  {
+    char slot_bar[32];
+    snprintf(slot_bar, sizeof(slot_bar), "SLOT-%c v%s  TCP:502",
+             OTA_GetCurrentSlotChar(), OTA_GetCurrentVersion());
+    ILI9341_DrawString(16, 148, slot_bar, COLOR_WHITE, COLOR_DARKGREY, 1);
+  }
 }
 
 void CabinetUI_UpdateData(float temp, float humi, uint8_t alarm, float temp_hi, float humi_hi)
 {
   char buf[48];
 
-  // 1. 刷新温度大字（局部覆写无闪烁）
+  // 1. 刷新温度大字（仅温度超限 Bit0=1 时亮橙色警示，局部覆写无闪烁）
   snprintf(buf, sizeof(buf), "%5.1f", temp);
-  ILI9341_DrawString(24, 88, buf, alarm ? COLOR_ORANGE : COLOR_WHITE, COLOR_PANEL_BG, 3);
+  ILI9341_DrawString(24, 88, buf, (alarm & 0x01U) ? COLOR_ORANGE : COLOR_WHITE, COLOR_PANEL_BG, 3);
 
-  // 2. 刷新湿度大字
+  // 2. 刷新湿度大字（仅湿度超限 Bit1=1 时亮橙色警示）
   snprintf(buf, sizeof(buf), "%5.1f", humi);
-  ILI9341_DrawString(179, 88, buf, COLOR_CYAN, COLOR_PANEL_BG, 3);
+  ILI9341_DrawString(179, 88, buf, (alarm & 0x02U) ? COLOR_ORANGE : COLOR_CYAN, COLOR_PANEL_BG, 3);
 
   // 3. 刷新中文动态报警阈值（Modbus RTU/TCP 与 Web 改完瞬间同步！）
   snprintf(buf, sizeof(buf), "上限:T>%.1f℃ H>%.1f%% ", temp_hi, humi_hi);
   ILI9341_DrawMixed16(16, 161, buf, COLOR_YELLOW, COLOR_DARKGREY);
 
-  // 4. 底部 24x24 粗体中文状态横幅（仅状态变化时整块重绘，零闪烁）
+  // 4. 底部 24x24 粗体中文状态横幅（精准区分 温度超限 / 湿度超限 / 温湿度超限 / 正常）
   if (alarm != last_ui_alarm)
   {
     last_ui_alarm = alarm;
-    if (alarm)
+    if (alarm == 0x01U)
+    {
+      ILI9341_FillRect(10, 188, 300, 44, COLOR_RED);
+      ILI9341_DrawCN24String(64, 198, "告警：温度超限！", COLOR_WHITE, COLOR_RED);
+    }
+    else if (alarm == 0x02U)
+    {
+      ILI9341_FillRect(10, 188, 300, 44, COLOR_RED);
+      ILI9341_DrawCN24String(64, 198, "告警：湿度超限！", COLOR_WHITE, COLOR_RED);
+    }
+    else if (alarm >= 0x03U)
     {
       ILI9341_FillRect(10, 188, 300, 44, COLOR_RED);
       ILI9341_DrawCN24String(52, 198, "告警：温湿度超限！", COLOR_WHITE, COLOR_RED);

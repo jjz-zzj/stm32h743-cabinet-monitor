@@ -24,3 +24,8 @@
 ~$*
 .DS_Store
 Thumbs.db
+qt_host/.venv*/
+qt_host/.python/
+qt_host/.uv_cache/
+**/__pycache__/
+firmware_out/

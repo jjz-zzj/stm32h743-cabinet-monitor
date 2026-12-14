@@ -3,6 +3,7 @@
 #include "ili9341.h"
 #include "w5500.h"
 #include "w25q64.h"
+#include "ota_service.h"
 #include <stdio.h>
 
 // ==================== 引用 main.c 中的外设句柄与共享数据 ====================
@@ -136,19 +137,31 @@ static void Task_Sensor(void *argument)
         float h_hi = mb_regs[4] / 10.0f;
         float h_lo = h_hi - 5.0f;
 
-        // 工业滞回防抖判警 + 写入 W25Q64 掉电黑匣子日志
-        if (!g_state.alarm_flag && (t > t_hi || h > h_hi))
+        // 独立双通道工业滞回判警（Bit0=温度超限, Bit1=湿度超限, 0x03=双超限）
+        uint8_t new_mask = g_state.alarm_flag;
+
+        // 温度独立滞回判断
+        if (!(new_mask & 0x01U) && (t > t_hi))       new_mask |=  0x01U;
+        else if ((new_mask & 0x01U) && (t < t_lo))   new_mask &= (uint8_t)(~0x01U);
+
+        // 湿度独立滞回判断
+        if (!(new_mask & 0x02U) && (h > h_hi))       new_mask |=  0x02U;
+        else if ((new_mask & 0x02U) && (h < h_lo))   new_mask &= (uint8_t)(~0x02U);
+
+        if (new_mask != g_state.alarm_flag)
         {
-          g_state.alarm_flag = 1;
-          HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_ON);
-          W25Q64_AppendLog(1, (int16_t)(t * 10.0f), (uint16_t)(h * 10.0f), mb_regs[3], mb_regs[4]);
-        }
-        else if (g_state.alarm_flag && (t < t_lo && h < h_lo))
-        {
-          g_state.alarm_flag = 0;
-          HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_OFF);
-          HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, BUZZER_OFF);
-          W25Q64_AppendLog(0, (int16_t)(t * 10.0f), (uint16_t)(h * 10.0f), mb_regs[3], mb_regs[4]);
+          g_state.alarm_flag = new_mask;
+          if (new_mask)
+          {
+            HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_ON);
+          }
+          else
+          {
+            HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_OFF);
+            HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, BUZZER_OFF);
+          }
+          // 精确记录故障位图到 W25Q64 掉电黑匣子 (0=恢复, 1=温度超限, 2=湿度超限, 3=双超限)
+          W25Q64_AppendLog(new_mask, (int16_t)(t * 10.0f), (uint16_t)(h * 10.0f), mb_regs[3], mb_regs[4]);
         }
 
         // 原子更新共享状态与 Modbus 保持寄存器
@@ -262,6 +275,9 @@ void CabinetRTOS_StartAndSupervise(void)
     printf("[FreeRTOS] 4 Tasks + 2 Mutexes + Joint IWDG1(4.0s) Started!\r\n");
     osMutexRelease(g_uartMutex);
   }
+
+  // FreeRTOS 4 任务全部创建成功 -> 若处于 OTA 试跑态，正式确认升级成功并转正！
+  OTA_ConfirmBootIfTrial();
 
   // 启动瞬间先喂一次狗
   HAL_IWDG_Refresh(&hiwdg1);

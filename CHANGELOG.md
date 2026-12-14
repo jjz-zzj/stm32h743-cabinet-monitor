@@ -4,6 +4,25 @@
 
 ---
 
+## [v9.0-bootloader-ota-qt6] - 2026-12-14 · 双 Bank A/B 分区 Bootloader + 以太网/串口 OTA + Qt 6 工业上位机 + 独立温湿超限告警 🏆✅
+### 新增重磅系统级模块
+- **独立双 Bank A/B 分区 Bootloader (`H743_Bootloader`, `0x08000000`, 12.7 KB)**：
+  - 规划 STM32H743 2MB 内部双 Bank Flash：`Bootloader (0x08000000, 128KB)`、`BootMeta (0x08020000, 128KB)`、`Slot A (0x08040000, Bank1 768KB)`、`Slot B (0x08100000, Bank2 768KB)`；
+  - 完整实现 64B 严格对齐 `BootMeta_t`（CRC-32 完整性保护）、镜像向量表（MSP/ResetHandler）与整包 IEEE CRC-32 校验、`Trial-Boot` 8s 看门狗试跑保护（连续 3 次未转正自动回滚旧槽防变砖）及干净关中断/重映射 `SCB->VTOR` 跳转。
+- **App 端双通道自定义二进制 OTA (`ota_shared.h` / `ota_service.h/c`)**：
+  - 在 W5500 新增 **Socket 2 (`:6000`)** 二进制 OTA TCP 服务（同时 `USART2` 串口复用同协议帧），支持 `GET_INFO / START / DATA / FINISH / ABORT`、禁止覆盖当前活动槽、首包向量表防呆校验、32B FlashWord 编程、**断线断点续传** 及 FreeRTOS 启动健康后自动 `OTA_ConfirmBootIfTrial()` 转正；
+  - Keil 工程配置双 Target（`SlotA v1.0.0 @ 0x08040000` 与 `SlotB v2.0.0 @ 0x08100000`）一键导出 `.bin` 升级包；同步加固 HTTP Socket 1 `1.5s` 空闲预连接防霸占超时。
+- **独立温/湿度超限告警位图升级**：
+  - 升级 `alarm_flag` 为 2-bit 独立滞回故障位图（`0=正常`、`1=温度超限`、`2=湿度超限`、`3=温湿度超限`），彩屏（24×24 中文横幅 + 对应超限数值变橙）、Web 控制台、W25Q64 黑匣子日志与 Qt 6 上位机四端精准区分具体超限条件，彩屏实时显示 `SLOT-A/B` 与版本号。
+- **Qt 6 (`PySide6 6.12.1`) 工业桌面上位机 (`qt_host/` + `启动Qt上位机.bat`)**：
+  - 实现以太网 TCP / 串口双通道切换、设备与槽位信息查询、`.bin` 向量表自动识别与 CRC-32 计算、后台 `QThread` 分块传输（实时进度条、KB/s 速率、会话日志）、**人工中断暂停与断点续传**，以及原生 `QPainter` 实时双曲线监控、双阈值掉电写入与 W25Q64 黑匣子表格。
+- **全链路真机端到端压测 100% 通过**：
+  - 独立告警 `al=1 / al=2 / al=3 / al=0` 及黑匣子事件 `#13~#16` 全验证；
+  - 实测 **Slot A v1.0.0 → 传输 30,720B 模拟断网 → 重连跳过擦除断点续传 (`99.6 KB/s`) → 整包 CRC-32 匹配 → 自动重启进入 Slot B v2.0.0 并确认转正 (`OTA=1`)**；
+  - 实测 **反向 Ping-Pong OTA (`Slot B v2.0.0 → Slot A v1.0.0`, `100.1 KB/s`, `OTA=2`, `RB=0`)** 双向无缝闭环！
+
+---
+
 ## [v8.0-w25q64-blackbox] - 2026-12-14 · 板载 W25Q64JV (8MB QSPI Flash) 掉电参数记忆与告警黑匣子 ✅
 ### 新增模块与硬件级避坑
 - **50MHz QUADSPI 外设与硬件排错**：启用反客板载 `W25Q64JV` 6 线 QSPI（`PB2/PB6/PD11/PD12/PE2/PD13`，`50MHz`、`Half Cycle`、`Flash Size=22`），定位并解决 CubeMX 默认 `GPIO_SPEED_FREQ_LOW` 压摆率不足与无外部上拉导致 `HOLD#(PD13)` 悬空锁死两大硬件坑，实测精准读出 Winbond **`JEDEC=EF4017` (8MB)**。

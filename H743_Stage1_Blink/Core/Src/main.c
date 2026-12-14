@@ -28,6 +28,7 @@
 #include "w5500.h"
 #include "app_rtos.h"
 #include "w25q64.h"
+#include "ota_service.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -113,7 +114,7 @@ int fputc(int ch, FILE *f)
 uint16_t mb_regs[MODBUS_REG_COUNT] = {0, 0, 0, 320, 650};
 
 uint8_t           mb_rx_byte = 0;      // 单字节中断接收缓存
-volatile uint8_t  mb_rx_buf[64];       // 一帧报文缓冲区
+volatile uint8_t  mb_rx_buf[1200];       // 一帧报文缓冲区
 volatile uint16_t mb_rx_len = 0;       // 已接收字节数
 volatile uint32_t mb_last_rx_tick = 0; // 最后收字节时刻（用于15ms静默判帧）
 
@@ -160,10 +161,20 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 // 解析完整一帧 Modbus RTU 报文并回复
 void Modbus_Process(void)
 {
+  static uint8_t rx[1200];
   uint16_t len = mb_rx_len;
-  uint8_t  rx[64];
+  if (len > sizeof(rx)) len = sizeof(rx);
   for (uint16_t i = 0; i < len; i++) rx[i] = mb_rx_buf[i];
   mb_rx_len = 0;
+
+  if (len >= 9 && rx[0] == OTA_SOF0 && rx[1] == OTA_SOF1)
+  {
+    uint8_t ota_tx[64];
+    uint16_t n = OTA_ProcessBinaryFrame(rx, len, ota_tx, sizeof(ota_tx));
+    if (n > 0) HAL_UART_Transmit(&huart2, ota_tx, n, 200);
+    if (OTA_IsRebootPending()) OTA_ExecuteReboot();
+    return;
+  }
 
   if (len < 8 || rx[0] != MODBUS_SLAVE_ADDR) return;
 
@@ -254,7 +265,10 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+  SCB->VTOR = APP_SLOT_ADDR;
+  __DSB();
+  __ISB();
+  __enable_irq();
   /* USER CODE END 1 */
 
   /* MPU Configuration--------------------------------------------------------*/

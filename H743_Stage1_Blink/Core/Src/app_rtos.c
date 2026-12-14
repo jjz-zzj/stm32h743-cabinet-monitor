@@ -1,4 +1,5 @@
 #include "app_rtos.h"
+#include "FreeRTOS.h"
 #include "ili9341.h"
 #include "w5500.h"
 #include <stdio.h>
@@ -28,6 +29,25 @@ extern void               Modbus_Process(void);
 #define HB_ALL_MASK       (HB_BIT_COMM | HB_BIT_SENSOR | HB_BIT_UI)
 
 static volatile uint32_t g_hb_mask = 0;
+static volatile uint32_t g_wdg_feeds = 0;
+
+static osThreadId_t g_hComm   = NULL;
+static osThreadId_t g_hSensor = NULL;
+static osThreadId_t g_hUI     = NULL;
+static osThreadId_t g_hSup    = NULL;
+
+void CabinetRTOS_GetDiag(CabinetDiag_t *out)
+{
+  if (!out) return;
+  out->uptime_s            = HAL_GetTick() / 1000U;
+  out->wdg_feeds           = g_wdg_feeds;
+  out->free_heap           = (uint32_t)xPortGetFreeHeapSize();
+  out->min_free_heap       = (uint32_t)xPortGetMinimumEverFreeHeapSize();
+  out->stack_free_bytes[0] = g_hComm   ? osThreadGetStackSpace(g_hComm)   : 0;
+  out->stack_free_bytes[1] = g_hSensor ? osThreadGetStackSpace(g_hSensor) : 0;
+  out->stack_free_bytes[2] = g_hUI     ? osThreadGetStackSpace(g_hUI)     : 0;
+  out->stack_free_bytes[3] = g_hSup    ? osThreadGetStackSpace(g_hSup)    : 0;
+}
 
 // ==================== 互斥量保护的共享系统状态结构体 ====================
 typedef struct {
@@ -229,9 +249,10 @@ void CabinetRTOS_StartAndSupervise(void)
     .priority   = osPriorityNormal
   };
 
-  osThreadNew(Task_Comm,   NULL, &comm_attr);
-  osThreadNew(Task_Sensor, NULL, &sensor_attr);
-  osThreadNew(Task_UI,     NULL, &ui_attr);
+  g_hSup    = osThreadGetId();
+  g_hComm   = osThreadNew(Task_Comm,   NULL, &comm_attr);
+  g_hSensor = osThreadNew(Task_Sensor, NULL, &sensor_attr);
+  g_hUI     = osThreadNew(Task_UI,     NULL, &ui_attr);
 
   if (osMutexAcquire(g_uartMutex, 50) == osOK)
   {
@@ -284,6 +305,7 @@ void CabinetRTOS_StartAndSupervise(void)
     if ((g_hb_mask & HB_ALL_MASK) == HB_ALL_MASK)
     {
       g_hb_mask = 0;
+      g_wdg_feeds++;
       HAL_IWDG_Refresh(&hiwdg1);
     }
 

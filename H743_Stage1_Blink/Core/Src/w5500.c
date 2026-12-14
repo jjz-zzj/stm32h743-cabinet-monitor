@@ -1,4 +1,5 @@
 #include "w5500.h"
+#include "app_rtos.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -152,30 +153,39 @@ static uint16_t W5500_Send(uint8_t sn, const uint8_t *buf, uint16_t len)
 {
   uint8_t reg_bsb = (uint8_t)(sn * 4 + 1);
   uint8_t tx_bsb  = (uint8_t)(sn * 4 + 2);
-  if (len == 0) return 0;
+  uint16_t sent = 0;
 
-  // 等待 TX 缓冲区有足够空间（带超时防死锁）
-  uint32_t t0 = HAL_GetTick();
-  while (W5500_ReadReg16Stable(Sn_TX_FSR, reg_bsb) < len)
+  // 自动按 1024 字节硬件分片流式发送，突破单 Socket 2KB 发送缓冲限制
+  while (sent < len)
   {
-    if ((HAL_GetTick() - t0) > 100) return 0;
+    uint16_t chunk = (uint16_t)(len - sent);
+    if (chunk > 1024U) chunk = 1024U;
+
+    uint32_t t0 = HAL_GetTick();
+    while (W5500_ReadReg16Stable(Sn_TX_FSR, reg_bsb) < chunk)
+    {
+      if ((HAL_GetTick() - t0) > 150) return sent;
+    }
+
+    uint16_t wr_ptr = W5500_ReadReg16(Sn_TX_WR, reg_bsb);
+    W5500_WriteBuf(wr_ptr, tx_bsb, buf + sent, chunk);
+
+    wr_ptr += chunk;
+    W5500_WriteReg16(Sn_TX_WR, reg_bsb, wr_ptr);
+    W5500_WriteReg8(Sn_IR, reg_bsb, 0x18); // 清除 SEND_OK 与 TIMEOUT 标志
+    W5500_ExecCmd(sn, Sn_CR_SEND);
+
+    t0 = HAL_GetTick();
+    while ((W5500_ReadReg8(Sn_IR, reg_bsb) & 0x18) == 0)
+    {
+      if ((HAL_GetTick() - t0) > 200) break;
+    }
+    uint8_t ir = W5500_ReadReg8(Sn_IR, reg_bsb);
+    W5500_WriteReg8(Sn_IR, reg_bsb, 0x18);
+    if (ir & 0x08) break; // TIMEOUT 中止
+    sent += chunk;
   }
-
-  uint16_t wr_ptr = W5500_ReadReg16(Sn_TX_WR, reg_bsb);
-  W5500_WriteBuf(wr_ptr, tx_bsb, buf, len);
-
-  wr_ptr += len;
-  W5500_WriteReg16(Sn_TX_WR, reg_bsb, wr_ptr);
-  W5500_WriteReg8(Sn_IR, reg_bsb, 0x10); // 清除 SEND_OK 标志
-  W5500_ExecCmd(sn, Sn_CR_SEND);
-
-  t0 = HAL_GetTick();
-  while ((W5500_ReadReg8(Sn_IR, reg_bsb) & 0x18) == 0) // 等待 SEND_OK 或 TIMEOUT
-  {
-    if ((HAL_GetTick() - t0) > 150) break;
-  }
-  W5500_WriteReg8(Sn_IR, reg_bsb, 0x18);
-  return len;
+  return sent;
 }
 
 // ==================== 公共初始化与状态 API ====================
@@ -310,8 +320,123 @@ static void W5500_ServeModbusTCP(uint16_t *mb_regs, uint16_t reg_count)
   }
 }
 
-// ==================== Socket 1: 嵌入式微型 Web 监控页 (:80) ====================
-static char http_tx_buf[1400];
+// ==================== Socket 1: 嵌入式工业 Web 控制台 (:80) ====================
+// 支持：1) GET / -> 零外链暗色大屏 SPA (AJAX 无刷新 + Canvas 实时双曲线 + 自定义阈值表单 + FreeRTOS 诊断)
+//      2) GET /api/status -> 轻量实时 JSON
+//      3) GET /api/set?t=XXX&h=YYY -> 安全校验并同步修改温湿度双阈值
+//      4) GET /favicon.ico -> 204 No Content
+
+static const char HTTP_INDEX_HTML[] =
+"HTTP/1.1 200 OK\r\n"
+"Content-Type: text/html; charset=utf-8\r\n"
+"Cache-Control: no-cache\r\n"
+"Connection: close\r\n\r\n"
+"<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>STM32H743 工业机柜监护控制台</title>"
+"<style>"
+":root{--bg:#0b1120;--card:#131c31;--bd:#1e293b;--tx:#f1f5f9;--sub:#94a3b8;--cy:#38bdf8;--yl:#facc15;--gn:#22c55e;--rd:#ef4444}"
+"*{box-sizing:border-box;margin:0;padding:0}"
+"body{background:var(--bg);color:var(--tx);font-family:'Segoe UI',system-ui,sans-serif;padding:18px;max-width:960px;margin:0 auto}"
+".top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--bd)}"
+".top h1{font-size:20px;letter-spacing:.5px}.top small{color:var(--sub);font-size:12px;display:block;margin-top:3px}"
+".badge{padding:6px 14px;border-radius:99px;font-weight:700;font-size:13px;display:inline-flex;align-items:center;gap:7px}"
+".ok{background:rgba(34,197,94,.16);color:var(--gn);border:1px solid rgba(34,197,94,.4)}"
+".err{background:rgba(239,68,68,.2);color:#fca5a5;border:1px solid var(--rd);animation:p 1s infinite}"
+"@keyframes p{50%{opacity:.55}}"
+".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-bottom:14px}"
+".card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px}"
+".lbl{font-size:12px;color:var(--sub);margin-bottom:6px;display:flex;justify-content:space-between}"
+".val{font-size:40px;font-weight:800;line-height:1.1}.tval{color:var(--yl)}.hval{color:var(--cy)}"
+".unit{font-size:16px;color:var(--sub);font-weight:500;margin-left:4px}"
+".subinfo{margin-top:8px;font-size:12px;color:var(--sub)}"
+"canvas{width:100%;height:200px;display:block;background:#080d1a;border-radius:8px;border:1px solid var(--bd)}"
+".row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px}"
+"input{background:#080d1a;border:1px solid #334155;color:#fff;padding:8px 10px;border-radius:7px;width:96px;font-size:14px}"
+"button{background:#2563eb;color:#fff;border:none;padding:8px 14px;border-radius:7px;font-size:13px;font-weight:600;cursor:pointer}"
+"button:hover{filter:brightness(1.12)}.btn-r{background:#dc2626}.btn-g{background:#16a34a}.btn-s{background:#334155}"
+".diag{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:10px}"
+".dbox{background:#080d1a;border:1px solid var(--bd);border-radius:8px;padding:10px;font-size:12px}"
+".dbox b{display:block;font-size:16px;color:#e2e8f0;margin-top:3px}"
+".bar{height:6px;background:#1e293b;border-radius:4px;overflow:hidden;margin-top:6px}.bar i{display:block;height:100%;background:var(--gn)}"
+"#msg{font-size:12px;color:var(--gn);min-height:18px;margin-top:8px}"
+"</style></head><body>"
+"<div class='top'><div><h1>STM32H743 工业机柜环境监护控制台</h1>"
+"<small>FreeRTOS CMSIS_V2 · W5500 硬协议栈 (192.168.10.100) · Modbus-TCP :502 · 1s 无刷新实时同步</small></div>"
+"<div id='st' class='badge ok'>● 连接中...</div></div>"
+"<div class='grid'>"
+"<div class='card'><div class='lbl'><span>实时温度 (SHT30)</span><span id='tlTag'>上限 32.0℃</span></div>"
+"<div class='val tval'><span id='t'>--.-</span><span class='unit'>℃</span></div>"
+"<div class='subinfo' id='tDelta'>等待采样...</div></div>"
+"<div class='card'><div class='lbl'><span>实时湿度 (SHT30)</span><span id='hlTag'>上限 65.0%</span></div>"
+"<div class='val hval'><span id='h'>--.-</span><span class='unit'>%RH</span></div>"
+"<div class='subinfo' id='hDelta'>等待采样...</div></div>"
+"<div class='card'><div class='lbl'><span>系统运行与看门狗 (IWDG1)</span><span>4.0s 联合监督</span></div>"
+"<div class='val' style='font-size:28px;color:#a7f3d0;margin-top:6px' id='up'>00:00:00</div>"
+"<div class='subinfo'>联合喂狗次数: <b id='wdg' style='color:#fff'>0</b> ｜ <span id='net'>在线</span></div></div>"
+"</div>"
+"<div class='card' style='margin-bottom:14px'><div class='lbl'><span>实时温湿度双通道趋势曲线（最近 60 秒）</span>"
+"<span><span style='color:var(--yl)'>■ 温度(℃)</span> &nbsp; <span style='color:var(--cy)'>■ 湿度(%)</span></span></div>"
+"<canvas id='cv' width='880' height='200'></canvas></div>"
+"<div class='card' style='margin-bottom:14px'><div class='lbl'><span>远程滞回报警阈值设置（同步生效于彩屏 + 蜂鸣器 + Modbus 寄存器）</span></div>"
+"<div class='row'>"
+"<label>温度上限(℃): <input id='inT' type='number' step='0.5' min='10' max='80' value='32.0'></label>"
+"<label>湿度上限(%): <input id='inH' type='number' step='1' min='10' max='95' value='65.0'></label>"
+"<button onclick='applyLim()'>保存并同步到硬件</button>"
+"<button class='btn-r' onclick='quickSet(250,650)'>报警联动测试 (25℃)</button>"
+"<button class='btn-g' onclick='quickSet(320,650)'>恢复默认 (32℃/65%)</button>"
+"</div><div id='msg'></div></div>"
+"<div class='card'><div class='lbl'><span>FreeRTOS 实时内核诊断（堆余量 & 4 任务栈高水位）</span><span>总堆 32768 B / 单任务栈 2048 B</span></div>"
+"<div class='diag'>"
+"<div class='dbox'>当前空闲堆 (FreeHeap)<b id='heap'>--</b><div class='bar'><i id='bHeap' style='width:50%'></i></div></div>"
+"<div class='dbox'>历史最低堆 (MinEver)<b id='minH'>--</b><div class='bar'><i id='bMinH' style='width:50%'></i></div></div>"
+"<div class='dbox'>Task_Comm 剩余栈<b id='s0'>--</b><div class='bar'><i id='b0'></i></div></div>"
+"<div class='dbox'>Task_Sensor 剩余栈<b id='s1'>--</b><div class='bar'><i id='b1'></i></div></div>"
+"<div class='dbox'>Task_UI 剩余栈<b id='s2'>--</b><div class='bar'><i id='b2'></i></div></div>"
+"<div class='dbox'>Task_Sup 剩余栈<b id='s3'>--</b><div class='bar'><i id='b3'></i></div></div>"
+"</div></div>"
+"<script>"
+"const th=[],hh=[],MAX=60;let initIn=false;"
+"const $=id=>document.getElementById(id);"
+"function fmt(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60),c=s%60;return [h,m,c].map(v=>String(v).padStart(2,'0')).join(':')}"
+"function draw(tl,hl){"
+"const cv=$('cv'),ctx=cv.getContext('2d'),W=cv.width,H=cv.height;"
+"ctx.clearRect(0,0,W,H);ctx.strokeStyle='#1e293b';ctx.lineWidth=1;"
+"for(let i=1;i<5;i++){let y=H*i/5;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke()}"
+"const mapY=(v,mn,mx)=>H-14-(Math.max(mn,Math.min(mx,v))-mn)/(mx-mn)*(H-28);"
+"ctx.setLineDash([5,5]);ctx.strokeStyle='rgba(250,204,21,.45)';let ty=mapY(tl,15,50);ctx.beginPath();ctx.moveTo(0,ty);ctx.lineTo(W,ty);ctx.stroke();"
+"ctx.strokeStyle='rgba(56,189,248,.35)';let hy=mapY(hl,0,100);ctx.beginPath();ctx.moveTo(0,hy);ctx.lineTo(W,hy);ctx.stroke();ctx.setLineDash([]);"
+"const plot=(arr,mn,mx,col)=>{if(arr.length<2)return;ctx.strokeStyle=col;ctx.lineWidth=2.4;ctx.beginPath();"
+"arr.forEach((v,i)=>{let x=i*(W/(MAX-1)),y=mapY(v,mn,mx);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke()};"
+"plot(th,15,50,'#facc15');plot(hh,0,100,'#38bdf8');"
+"}"
+"async function poll(){try{"
+"const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();"
+"$('t').textContent=d.t.toFixed(1);$('h').textContent=d.h.toFixed(1);"
+"$('tlTag').textContent='上限 '+d.tl.toFixed(1)+'℃';$('hlTag').textContent='上限 '+d.hl.toFixed(1)+'%';"
+"$('tDelta').textContent='距离告警余量: '+(d.tl-d.t).toFixed(1)+' ℃ (回差 1.5℃)';"
+"$('hDelta').textContent='距离告警余量: '+(d.hl-d.h).toFixed(1)+' % (回差 5.0%)';"
+"if(!initIn){$('inT').value=d.tl.toFixed(1);$('inH').value=d.hl.toFixed(1);initIn=true;}"
+"const st=$('st');if(d.al){st.className='badge err';st.textContent='▲ 告警：温湿度超限！';}"
+"else{st.className='badge ok';st.textContent='● 系统状态：运行正常';}"
+"$('up').textContent=fmt(d.up);$('wdg').textContent=d.wdg;$('net').textContent='延迟正常 · 已同步';"
+"$('heap').textContent=d.heap+' B';$('bHeap').style.width=(d.heap/327.68).toFixed(1)+'%';"
+"$('minH').textContent=d.minHeap+' B';$('bMinH').style.width=(d.minHeap/327.68).toFixed(1)+'%';"
+"d.stk.forEach((v,i)=>{$('s'+i).textContent=v+' B';$('b'+i).style.width=Math.min(100,(v/20.48)).toFixed(1)+'%';});"
+"th.push(d.t);hh.push(d.h);if(th.length>MAX){th.shift();hh.shift();}draw(d.tl,d.hl);"
+"}catch(e){$('net').textContent='重连中...';}}"
+"async function quickSet(t10,h10){try{"
+"const r=await fetch('/api/set?t='+t10+'&h='+h10);const d=await r.json();"
+"if(d.ok){$('inT').value=d.tl.toFixed(1);$('inH').value=d.hl.toFixed(1);"
+"$('msg').textContent='✔ 已同步写入 STM32 寄存器：温度上限 '+d.tl.toFixed(1)+'℃，湿度上限 '+d.hl.toFixed(1)+'%';poll();}"
+"}catch(e){$('msg').textContent='✖ 下发失败，请检查网络连接';}}"
+"function applyLim(){const tv=Math.round(parseFloat($('inT').value)*10),hv=Math.round(parseFloat($('inH').value)*10);"
+"if(isNaN(tv)||isNaN(hv)||tv<100||tv>800||hv<100||hv>950){$('msg').textContent='✖ 范围非法：温度 10~80℃，湿度 10~95%';return;}"
+"quickSet(tv,hv);}"
+"poll();setInterval(poll,1000);"
+"</script></body></html>";
+
+static char http_tx_buf[512];
 
 static void W5500_ServeHttp(uint16_t *mb_regs, uint16_t reg_count)
 {
@@ -339,53 +464,77 @@ static void W5500_ServeHttp(uint16_t *mb_regs, uint16_t reg_count)
       {
         rx[len] = '\0';
 
-        // 支持网页快捷按钮修改温度上限：GET /set?t=250 或 /set?t=320
-        char *p = strstr(rx, "GET /set?t=");
-        if (p && reg_count >= 5)
+        if (strncmp(rx, "GET /favicon.ico", 16) == 0)
         {
-          int val = atoi(p + 11);
-          if (val >= 100 && val <= 800)
+          static const char resp204[] = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+          W5500_Send(sn, (const uint8_t *)resp204, (uint16_t)(sizeof(resp204) - 1));
+        }
+        else if (strncmp(rx, "GET /api/status", 15) == 0)
+        {
+          CabinetDiag_t diag = {0};
+          CabinetRTOS_GetDiag(&diag);
+          float t    = ((int16_t)mb_regs[0]) / 10.0f;
+          float h    = mb_regs[1] / 10.0f;
+          uint8_t al = (uint8_t)mb_regs[2];
+          float t_hi = mb_regs[3] / 10.0f;
+          float h_hi = mb_regs[4] / 10.0f;
+
+          int n = snprintf(http_tx_buf, sizeof(http_tx_buf),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n"
+            "{\"t\":%.1f,\"h\":%.1f,\"al\":%u,\"tl\":%.1f,\"hl\":%.1f,"
+            "\"up\":%lu,\"wdg\":%lu,\"heap\":%lu,\"minHeap\":%lu,"
+            "\"stk\":[%lu,%lu,%lu,%lu]}",
+            t, h, (unsigned)al, t_hi, h_hi,
+            (unsigned long)diag.uptime_s, (unsigned long)diag.wdg_feeds,
+            (unsigned long)diag.free_heap, (unsigned long)diag.min_free_heap,
+            (unsigned long)diag.stack_free_bytes[0], (unsigned long)diag.stack_free_bytes[1],
+            (unsigned long)diag.stack_free_bytes[2], (unsigned long)diag.stack_free_bytes[3]);
+          if (n > 0)
           {
-            mb_regs[3] = (uint16_t)val;
-            printf("[HTTP] Temp Limit Updated -> %.1fC\r\n", val / 10.0f);
+            if (n >= (int)sizeof(http_tx_buf)) n = sizeof(http_tx_buf) - 1;
+            W5500_Send(sn, (const uint8_t *)http_tx_buf, (uint16_t)n);
           }
         }
-
-        float t    = ((int16_t)mb_regs[0]) / 10.0f;
-        float h    = mb_regs[1] / 10.0f;
-        uint8_t al = (uint8_t)mb_regs[2];
-        float t_hi = mb_regs[3] / 10.0f;
-        float h_hi = mb_regs[4] / 10.0f;
-
-        int n = snprintf(http_tx_buf, sizeof(http_tx_buf),
-          "HTTP/1.1 200 OK\r\n"
-          "Content-Type: text/html; charset=utf-8\r\n"
-          "Connection: close\r\n\r\n"
-          "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-          "<meta http-equiv='refresh' content='2;url=/'>"
-          "<title>STM32H743 机柜监控</title>"
-          "<style>body{background:#0f172a;color:#f8fafc;font-family:sans-serif;text-align:center;margin:24px}"
-          ".card{display:inline-block;background:#1e293b;border-radius:12px;padding:18px 28px;margin:10px;min-width:150px}"
-          ".val{font-size:38px;font-weight:bold;color:#38bdf8}"
-          ".st{display:inline-block;padding:12px 32px;border-radius:8px;font-size:20px;font-weight:bold;margin:14px;background:%s}"
-          "a{display:inline-block;margin:8px;padding:10px 18px;background:#334155;color:#fff;text-decoration:none;border-radius:6px}</style>"
-          "</head><body><h2>STM32H743 工业机柜环境监护系统 (W5500)</h2>"
-          "<div class='card'><div>实时温度</div><div class='val'>%.1f &deg;C</div></div>"
-          "<div class='card'><div>实时湿度</div><div class='val'>%.1f %%</div></div><br>"
-          "<div class='st'>%s</div>"
-          "<p>当前告警阈值：温度 &gt; %.1f&deg;C ｜ 湿度 &gt; %.1f%% ｜ Modbus-TCP 端口: 502</p>"
-          "<a href='/set?t=250'>测试报警 (设上限25.0&deg;C)</a>"
-          "<a href='/set?t=320'>恢复正常 (设上限32.0&deg;C)</a>"
-          "</body></html>",
-          al ? "#dc2626" : "#16a34a",
-          t, h,
-          al ? "!! ALARM ACTIVE 告警中 !!" : "STATUS: NORMAL 运行正常",
-          t_hi, h_hi);
-
-        if (n > 0)
+        else if (strncmp(rx, "GET /api/set?", 13) == 0 || strncmp(rx, "GET /set?", 9) == 0)
         {
-          if (n >= (int)sizeof(http_tx_buf)) n = sizeof(http_tx_buf) - 1;
-          W5500_Send(sn, (const uint8_t *)http_tx_buf, (uint16_t)n);
+          uint8_t ok = 0;
+          // 只解析请求行 URL（截断在第二个空格处），避免误匹配 HTTP 请求头
+          char *sp = strchr(rx + 4, ' ');
+          if (sp) *sp = '\0';
+          if (reg_count >= 5)
+          {
+            char *pt = strstr(rx, "t=");
+            if (pt)
+            {
+              int v = atoi(pt + 2);
+              if (v >= 100 && v <= 800) { mb_regs[3] = (uint16_t)v; ok = 1; }
+            }
+            char *ph = strstr(rx, "h=");
+            if (ph)
+            {
+              int v = atoi(ph + 2);
+              if (v >= 100 && v <= 950) { mb_regs[4] = (uint16_t)v; ok = 1; }
+            }
+            if (ok)
+            {
+              printf("[HTTP] Limits -> T>%.1fC, H>%.1f%%\r\n", mb_regs[3] / 10.0f, mb_regs[4] / 10.0f);
+            }
+          }
+          int n = snprintf(http_tx_buf, sizeof(http_tx_buf),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json\r\n"
+            "Connection: close\r\n\r\n"
+            "{\"ok\":%u,\"tl\":%.1f,\"hl\":%.1f}",
+            (unsigned)ok, mb_regs[3] / 10.0f, mb_regs[4] / 10.0f);
+          if (n > 0) W5500_Send(sn, (const uint8_t *)http_tx_buf, (uint16_t)n);
+        }
+        else
+        {
+          // 默认返回完整的暗色工业 SPA 控制台（流式分片发送，零 RAM 拷贝）
+          W5500_Send(sn, (const uint8_t *)HTTP_INDEX_HTML, (uint16_t)(sizeof(HTTP_INDEX_HTML) - 1));
         }
         W5500_ExecCmd(sn, Sn_CR_DISCON);
       }

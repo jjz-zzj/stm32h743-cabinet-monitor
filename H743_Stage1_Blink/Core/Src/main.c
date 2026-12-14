@@ -44,6 +44,7 @@
 I2C_HandleTypeDef hi2c1;
 
 UART_HandleTypeDef huart1;
+UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 
@@ -55,6 +56,7 @@ static void MPU_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_I2C1_Init(void);
+static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -77,11 +79,114 @@ int fputc(int ch, FILE *f)
 #define RELAY_ON    GPIO_PIN_RESET
 #define RELAY_OFF   GPIO_PIN_SET
 
-// ????????(????????????)
-#define TEMP_ALARM_HIGH   30.0f   // ?? > 30.0? ????
-#define TEMP_ALARM_LOW    29.0f   // ???? < 29.0? ?????
-#define HUMI_ALARM_HIGH   65.0f   // ?? > 65.0% ????
-#define HUMI_ALARM_LOW    60.0f   // ???? < 60.0% ?????
+// ==================== 新增：Modbus RTU 从机核心 ====================
+#define MODBUS_SLAVE_ADDR  0x01
+#define MODBUS_REG_COUNT   5
+
+// 寄存器：[0]温度x10, [1]湿度x10, [2]告警状态, [3]温度上限x10(默认32.0℃), [4]湿度上限x10(默认65.0%)
+uint16_t mb_regs[MODBUS_REG_COUNT] = {0, 0, 0, 320, 650};
+
+uint8_t           mb_rx_byte = 0;      // 单字节中断接收缓存
+volatile uint8_t  mb_rx_buf[64];       // 一帧报文缓冲区
+volatile uint16_t mb_rx_len = 0;       // 已接收字节数
+volatile uint32_t mb_last_rx_tick = 0; // 最后收字节时刻（用于15ms静默判帧）
+
+// 标准 Modbus CRC-16 计算
+uint16_t Modbus_CRC16(const uint8_t *buf, uint16_t len)
+{
+  uint16_t crc = 0xFFFF;
+  for (uint16_t i = 0; i < len; i++)
+  {
+    crc ^= buf[i];
+    for (uint8_t j = 0; j < 8; j++)
+    {
+      if (crc & 0x0001) crc = (crc >> 1) ^ 0xA001;
+      else              crc >>= 1;
+    }
+  }
+  return crc;
+}
+
+// 串口 2 接收中断回调（每收到 1 字节自动进来存进数组）
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+  {
+    if (mb_rx_len < sizeof(mb_rx_buf))
+    {
+      mb_rx_buf[mb_rx_len++] = mb_rx_byte;
+      mb_last_rx_tick = HAL_GetTick();
+    }
+    HAL_UART_Receive_IT(&huart2, &mb_rx_byte, 1);
+  }
+}
+
+// 总线干扰报错自动恢复接收（防死锁）
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+  {
+    __HAL_UART_CLEAR_OREFLAG(huart);
+    HAL_UART_Receive_IT(&huart2, &mb_rx_byte, 1);
+  }
+}
+
+// 解析完整一帧 Modbus RTU 报文并回复
+void Modbus_Process(void)
+{
+  uint16_t len = mb_rx_len;
+  uint8_t  rx[64];
+  for (uint16_t i = 0; i < len; i++) rx[i] = mb_rx_buf[i];
+  mb_rx_len = 0;
+
+  if (len < 8 || rx[0] != MODBUS_SLAVE_ADDR) return;
+
+  uint16_t calc_crc = Modbus_CRC16(rx, len - 2);
+  uint16_t recv_crc = (uint16_t)rx[len - 2] | ((uint16_t)rx[len - 1] << 8);
+  if (calc_crc != recv_crc)
+  {
+    printf("[Modbus] CRC Error!\r\n");
+    return;
+  }
+
+  uint8_t func = rx[1];
+  uint8_t tx[64];
+
+  if (func == 0x03) // 功能码 03H：读多个保持寄存器
+  {
+    uint16_t start_addr = ((uint16_t)rx[2] << 8) | rx[3];
+    uint16_t reg_cnt    = ((uint16_t)rx[4] << 8) | rx[5];
+    if (reg_cnt > 0 && (start_addr + reg_cnt) <= MODBUS_REG_COUNT)
+    {
+      tx[0] = MODBUS_SLAVE_ADDR;
+      tx[1] = 0x03;
+      tx[2] = (uint8_t)(reg_cnt * 2);
+      for (uint16_t i = 0; i < reg_cnt; i++)
+      {
+        uint16_t val = mb_regs[start_addr + i];
+        tx[3 + i * 2]     = (uint8_t)(val >> 8);
+        tx[3 + i * 2 + 1] = (uint8_t)(val & 0xFF);
+      }
+      uint16_t tx_len = 3 + reg_cnt * 2;
+      uint16_t crc = Modbus_CRC16(tx, tx_len);
+      tx[tx_len++] = (uint8_t)(crc & 0xFF);
+      tx[tx_len++] = (uint8_t)(crc >> 8);
+      HAL_UART_Transmit(&huart2, tx, tx_len, 100);
+    }
+  }
+  else if (func == 0x06) // 功能码 06H：远程改写单个阈值寄存器
+  {
+    uint16_t reg_addr = ((uint16_t)rx[2] << 8) | rx[3];
+    uint16_t reg_val  = ((uint16_t)rx[4] << 8) | rx[5];
+    if ((reg_addr == 3 && reg_val >= 100 && reg_val <= 800) ||
+        (reg_addr == 4 && reg_val >= 100 && reg_val <= 950))
+    {
+      mb_regs[reg_addr] = reg_val;
+      HAL_UART_Transmit(&huart2, rx, 8, 100);
+      printf("[Modbus] Reg[%d] Updated -> %d\r\n", reg_addr, reg_val);
+    }
+  }
+}
 
 // ?? SHT30 ???,?? 0 ????,? 0 ????
 uint8_t SHT30_Read(float *temp, float *humi)
@@ -148,10 +253,11 @@ int main(void)
   MX_GPIO_Init();
   MX_USART1_UART_Init();
   MX_I2C1_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
   HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, BUZZER_OFF); // ?????????
   HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_OFF);  // ?????????
-
+  HAL_UART_Receive_IT(&huart2, &mb_rx_byte, 1); // ➕ 新增：启动 USART2 接收中断
   uint32_t last_sample_tick = 0; // ???? SHT30 ????
   uint32_t last_alarm_tick  = 0; // ???????????
   uint8_t  alarm_flag = 0;       // ????:0=??,1=????
@@ -174,20 +280,28 @@ int main(void)
       last_sample_tick = now;
       if (SHT30_Read(&temp, &humi) == 0)
       {
-        // ????:??????,?????????,?????
-        if (!alarm_flag && (temp > TEMP_ALARM_HIGH || humi > HUMI_ALARM_HIGH))
+        
+				float temp_hi = mb_regs[3] / 10.0f;
+				float temp_lo = temp_hi - 1.5f;
+				float humi_hi = mb_regs[4] / 10.0f;
+				float humi_lo = humi_hi - 5.0f;// ????:??????,?????????,?????
+				
+        if (!alarm_flag && (temp > temp_hi || humi > humi_hi))
         {
           alarm_flag = 1;
           HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_ON);  // ?????
         }
-        else if (alarm_flag && (temp < TEMP_ALARM_LOW && humi < HUMI_ALARM_LOW))
+        else if (alarm_flag && (temp < temp_lo && humi < humi_lo))
         {
           alarm_flag = 0;
           HAL_GPIO_WritePin(GPIOE, GPIO_PIN_4, RELAY_OFF); // ?????
           HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, BUZZER_OFF); // ????
         }
 
-        // ?? 3 ????? VOFA+:??, ??, ??????(0?100?????)
+        
+				mb_regs[0] = (uint16_t)((int16_t)(temp * 10.0f));
+				mb_regs[1] = (uint16_t)(humi * 10.0f);
+				mb_regs[2] = alarm_flag;// ?? 3 ????? VOFA+:??, ??, ??????(0?100?????)
         printf("SHT30:%.2f,%.2f,%d\r\n", temp, humi, alarm_flag ? 100 : 0);
       }
       else
@@ -199,7 +313,7 @@ int main(void)
     // ??? 2?????????????(???,??????!)
     if (alarm_flag)
     {
-      // ???:?�?? 100ms??? 400ms�??????,??????
+      // ???:?�?? 100ms??? 400ms�??????,??????
       uint32_t interval = beep_phase ? 100 : 400;
       if ((now - last_alarm_tick) >= interval)
       {
@@ -218,6 +332,11 @@ int main(void)
         HAL_GPIO_TogglePin(GPIOH, GPIO_PIN_7);
         HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, BUZZER_OFF);
       }
+    }
+		    // ➕ 新增【任务 3】：总线静默满 15ms 说明收到完整一帧 Modbus 报文，立刻解析！
+    if (mb_rx_len > 0 && (now - mb_last_rx_tick) >= 15)
+    {
+      Modbus_Process();
     }
   }
   /* USER CODE END 3 */
@@ -378,6 +497,54 @@ static void MX_USART1_UART_Init(void)
 }
 
 /**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 9600;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart2.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart2.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart2.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart2, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetRxFifoThreshold(&huart2, UART_RXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_DisableFifoMode(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -393,6 +560,7 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOE_CLK_ENABLE();
   __HAL_RCC_GPIOH_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOD_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */

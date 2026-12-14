@@ -14,8 +14,8 @@
 | **Stage 1** | 最小系统点灯 + 串口打印心跳 | CubeMX 时钟树(400MHz)、`PH7` 推挽、`USART1` + `fputc` + MicroLIB | ✅ **已完成** |
 | **Stage 2** | 温湿度传感器实时采集与波形显示 | 硬件 `I2C1` (`PB8/PB9`)、`SHT30` 驱动、VOFA+ `FireWater` 双曲线 | ✅ **已完成** |
 | **Stage 3** | 声光报警 + 继电器保护与非阻塞调度 | GPIO (`PE3` 高电平蜂鸣 / `PE4` 继电器预留) + `HAL_GetTick` 非阻塞 + 滞回防抖 | ✅ **已完成** *(蜂鸣器实测通过)* |
-| **Stage 4** | 工业 RS485 总线通信 | `USART2` (`PD5/PD6`) + MAX485 + Modbus RTU 协议 | ⏳ 下一关 |
-| **Stage 5** | 本地彩屏 UI 交互 + 模拟量采样 | `SPI1` (`ILI9341` 触摸屏) + 16 位 ADC | 📋 规划中 |
+| **Stage 4** | 工业 RS485 总线通信 | `USART2` (`PD5/PD6`) + CH340G/RS485 + Modbus RTU (`03H`/`06H` + CRC-16) | ✅ **已完成** *(双向测控通过)* |
+| **Stage 5** | 本地彩屏 UI 交互 + 模拟量采样 | `SPI1` (`ILI9341` 触摸屏) + 16 位 ADC | ⏳ 下一关 |
 | **Stage 6** | 以太网远程上报监控 | `SPI2` (`W5500`) + TCP / Modbus-TCP | 📋 规划中 |
 | **Stage 7** | RTOS 多任务实时解耦调度 | FreeRTOS 多任务 + 消息队列 + 互斥量 + 独立看门狗 IWDG | 📋 规划中 |
 

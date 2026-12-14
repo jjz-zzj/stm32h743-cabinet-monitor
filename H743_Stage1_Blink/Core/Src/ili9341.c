@@ -1,4 +1,5 @@
 #include "ili9341.h"
+#include "cn_font.h"
 #include <stdio.h>
 
 static SPI_HandleTypeDef *lcd_spi = NULL;
@@ -266,7 +267,102 @@ void ILI9341_DrawString(uint16_t x, uint16_t y, const char *str, uint16_t fg, ui
   }
 }
 
-// ==================== 工业机柜环境监护系统专属 UI ====================
+// ==================== 中文点阵渲染引擎 (16x16 宋体 & 24x24 雅黑粗体) ====================
+static void ILI9341_DrawBitmap(uint16_t x, uint16_t y, uint8_t size, const uint8_t *bmp, uint16_t fg, uint16_t bg)
+{
+  if (x + size > LCD_WIDTH || y + size > LCD_HEIGHT) return;
+  LCD_SetWindow(x, y, x + size - 1, y + size - 1);
+
+  uint8_t fg_hi = (uint8_t)(fg >> 8), fg_lo = (uint8_t)(fg & 0xFF);
+  uint8_t bg_hi = (uint8_t)(bg >> 8), bg_lo = (uint8_t)(bg & 0xFF);
+  uint8_t bpr = size / 8;
+
+  LCD_CS_LOW();
+  LCD_DC_DATA();
+  for (uint8_t row = 0; row < size; row++)
+  {
+    uint16_t idx = 0;
+    for (uint8_t bx = 0; bx < bpr; bx++)
+    {
+      uint8_t byte = bmp[row * bpr + bx];
+      for (uint8_t bit = 0; bit < 8; bit++)
+      {
+        uint8_t on = (byte & (0x80 >> bit)) ? 1 : 0;
+        spi_line_buf[idx++] = on ? fg_hi : bg_hi;
+        spi_line_buf[idx++] = on ? fg_lo : bg_lo;
+      }
+    }
+    HAL_SPI_Transmit(lcd_spi, spi_line_buf, (uint16_t)(size * 2), 100);
+  }
+  LCD_CS_HIGH();
+}
+
+// 16px 中英文混排（UTF-8 中文 16x16 + ASCII 12x16 同基线对齐）
+void ILI9341_DrawMixed16(uint16_t x, uint16_t y, const char *s, uint16_t fg, uint16_t bg)
+{
+  const uint8_t *p = (const uint8_t *)s;
+  while (*p)
+  {
+    if (*p < 0x80)
+    {
+      if (x + 12 > LCD_WIDTH) break;
+      ILI9341_DrawChar(x, y, (char)(*p), fg, bg, 2);
+      x += 12;
+      p += 1;
+    }
+    else if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+    {
+      if (x + 16 > LCD_WIDTH) break;
+      for (uint16_t i = 0; i < CN_FONT16_COUNT; i++)
+      {
+        if (g_cn_font16[i].utf8[0] == p[0] &&
+            g_cn_font16[i].utf8[1] == p[1] &&
+            g_cn_font16[i].utf8[2] == p[2])
+        {
+          ILI9341_DrawBitmap(x, y, 16, g_cn_font16[i].bitmap, fg, bg);
+          break;
+        }
+      }
+      x += 16;
+      p += 3;
+    }
+    else
+    {
+      p += 1;
+    }
+  }
+}
+
+// 24x24 大号粗体中文字符串渲染（用于状态横幅）
+void ILI9341_DrawCN24String(uint16_t x, uint16_t y, const char *s, uint16_t fg, uint16_t bg)
+{
+  const uint8_t *p = (const uint8_t *)s;
+  while (*p)
+  {
+    if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2])
+    {
+      if (x + 24 > LCD_WIDTH) break;
+      for (uint16_t i = 0; i < CN_FONT24_COUNT; i++)
+      {
+        if (g_cn_font24[i].utf8[0] == p[0] &&
+            g_cn_font24[i].utf8[1] == p[1] &&
+            g_cn_font24[i].utf8[2] == p[2])
+        {
+          ILI9341_DrawBitmap(x, y, 24, g_cn_font24[i].bitmap, fg, bg);
+          break;
+        }
+      }
+      x += 24;
+      p += 3;
+    }
+    else
+    {
+      p += 1;
+    }
+  }
+}
+
+// ==================== 工业机柜环境监护系统专属中文 UI ====================
 static uint8_t last_ui_alarm = 0xFF;
 
 void CabinetUI_DrawStaticLayout(void)
@@ -274,52 +370,52 @@ void CabinetUI_DrawStaticLayout(void)
   last_ui_alarm = 0xFF;
   ILI9341_FillScreen(COLOR_BLACK);
 
-  // 顶部标题栏
+  // 顶部深蓝中文标题栏
   ILI9341_FillRect(0, 0, 320, 34, COLOR_NAVY);
-  ILI9341_DrawString(10, 9, "STM32H743 CABINET MONITOR", COLOR_WHITE, COLOR_NAVY, 2);
+  ILI9341_DrawMixed16(50, 9, "H743 工业机柜环境监护系统", COLOR_WHITE, COLOR_NAVY);
 
-  // 左侧温度卡片框
+  // 左侧实时温度卡片框
   ILI9341_FillRect(10, 44, 145, 92, COLOR_PANEL_BG);
-  ILI9341_DrawString(20, 52, "TEMP (C)", COLOR_YELLOW, COLOR_PANEL_BG, 2);
+  ILI9341_DrawMixed16(30, 52, "实时温度(℃)", COLOR_YELLOW, COLOR_PANEL_BG);
 
-  // 右侧湿度卡片框
+  // 右侧实时湿度卡片框
   ILI9341_FillRect(165, 44, 145, 92, COLOR_PANEL_BG);
-  ILI9341_DrawString(175, 52, "HUMI (%)", COLOR_CYAN, COLOR_PANEL_BG, 2);
+  ILI9341_DrawMixed16(187, 52, "实时湿度(%)", COLOR_CYAN, COLOR_PANEL_BG);
 
-  // 中部 Modbus 阈值与通信信息区
-  ILI9341_FillRect(10, 144, 300, 36, COLOR_DARKGREY);
-  ILI9341_DrawString(18, 155, "MODBUS ID:01  9600-8N1", COLOR_WHITE, COLOR_DARKGREY, 1);
+  // 中部网络/Modbus 与 RTOS 状态栏
+  ILI9341_FillRect(10, 144, 300, 38, COLOR_DARKGREY);
+  ILI9341_DrawString(16, 148, "MODBUS:01  TCP:502", COLOR_WHITE, COLOR_DARKGREY, 1);
 }
 
 void CabinetUI_UpdateData(float temp, float humi, uint8_t alarm, float temp_hi, float humi_hi)
 {
-  char buf[40];
+  char buf[48];
 
   // 1. 刷新温度大字（局部覆写无闪烁）
   snprintf(buf, sizeof(buf), "%5.1f", temp);
-  ILI9341_DrawString(20, 86, buf, alarm ? COLOR_ORANGE : COLOR_WHITE, COLOR_PANEL_BG, 3);
+  ILI9341_DrawString(24, 88, buf, alarm ? COLOR_ORANGE : COLOR_WHITE, COLOR_PANEL_BG, 3);
 
   // 2. 刷新湿度大字
   snprintf(buf, sizeof(buf), "%5.1f", humi);
-  ILI9341_DrawString(175, 86, buf, COLOR_CYAN, COLOR_PANEL_BG, 3);
+  ILI9341_DrawString(179, 88, buf, COLOR_CYAN, COLOR_PANEL_BG, 3);
 
-  // 3. 刷新动态 Modbus 报警阈值（上位机改完瞬间同步显示！）
-  snprintf(buf, sizeof(buf), "LIM: T>%.1fC  H>%.1f%%  ", temp_hi, humi_hi);
-  ILI9341_DrawString(18, 166, buf, COLOR_YELLOW, COLOR_DARKGREY, 1);
+  // 3. 刷新中文动态报警阈值（Modbus RTU/TCP 与 Web 改完瞬间同步！）
+  snprintf(buf, sizeof(buf), "上限:T>%.1f℃ H>%.1f%% ", temp_hi, humi_hi);
+  ILI9341_DrawMixed16(16, 161, buf, COLOR_YELLOW, COLOR_DARKGREY);
 
-  // 4. 底部告警状态横幅（仅状态变化时整块重绘，零闪烁）
+  // 4. 底部 24x24 粗体中文状态横幅（仅状态变化时整块重绘，零闪烁）
   if (alarm != last_ui_alarm)
   {
     last_ui_alarm = alarm;
     if (alarm)
     {
-      ILI9341_FillRect(10, 188, 300, 42, COLOR_RED);
-      ILI9341_DrawString(22, 201, "!! ALARM ACTIVE !!", COLOR_WHITE, COLOR_RED, 2);
+      ILI9341_FillRect(10, 188, 300, 44, COLOR_RED);
+      ILI9341_DrawCN24String(52, 198, "告警：温湿度超限！", COLOR_WHITE, COLOR_RED);
     }
     else
     {
-      ILI9341_FillRect(10, 188, 300, 42, COLOR_DARKGREEN);
-      ILI9341_DrawString(48, 201, "STATUS: NORMAL", COLOR_WHITE, COLOR_DARKGREEN, 2);
+      ILI9341_FillRect(10, 188, 300, 44, COLOR_DARKGREEN);
+      ILI9341_DrawCN24String(52, 198, "系统状态：运行正常", COLOR_WHITE, COLOR_DARKGREEN);
     }
   }
 }

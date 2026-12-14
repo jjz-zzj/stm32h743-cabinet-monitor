@@ -37,6 +37,8 @@ void ILI9341_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t c
 void ILI9341_FillScreen(uint16_t color);
 void ILI9341_DrawChar(uint16_t x, uint16_t y, char c, uint16_t fg, uint16_t bg, uint8_t scale);
 void ILI9341_DrawString(uint16_t x, uint16_t y, const char *str, uint16_t fg, uint16_t bg, uint8_t scale);
+void ILI9341_DrawMixed16(uint16_t x, uint16_t y, const char *utf8_str, uint16_t fg, uint16_t bg);
+void ILI9341_DrawCN24String(uint16_t x, uint16_t y, const char *utf8_str, uint16_t fg, uint16_t bg);
 
 // 工业机柜环境监护系统专属 UI 渲染接口
 void CabinetUI_DrawStaticLayout(void);

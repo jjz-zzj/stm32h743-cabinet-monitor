@@ -190,7 +190,7 @@ static void Task_UI(void *argument)
     // 在信息栏右侧实时显示 FreeRTOS 运行秒数与看门狗存活标识
     uint32_t uptime_s = HAL_GetTick() / 1000U;
     snprintf(rtos_tag, sizeof(rtos_tag), "RTOS:%05lus WDG", (unsigned long)uptime_s);
-    ILI9341_DrawString(196, 155, rtos_tag, COLOR_GREEN, COLOR_DARKGREY, 1);
+    ILI9341_DrawString(196, 148, rtos_tag, COLOR_GREEN, COLOR_DARKGREY, 1);
 
     g_hb_mask |= HB_BIT_UI; // 上报 UI 刷新任务存活心跳
     osDelay(250);
